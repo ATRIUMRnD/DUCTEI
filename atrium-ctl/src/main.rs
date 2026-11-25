@@ -93,6 +93,29 @@ fn drive_back(state: &Path) -> bool {
     ok
 }
 
+/// Read-only look at the paths a tick touches, for the fatal line. An io error
+/// alone never names its file (Nov 2026: seven "os error 3" stops, no path, and
+/// no log line either, because the log folder sits under the same state dir).
+/// Each path reads "ok" or its error, plus where the state folder really lives:
+/// D:\ATRIUM is a junction to E:\ATRIUM, so a missing E: shows up as "path not found".
+fn probe_state(state: &Path) -> String {
+    let look = |label: &str, p: &Path| match fs::metadata(p) {
+        Ok(_) => format!("{label} ok"),
+        Err(e) => format!("{label} {} ({e})", p.display()),
+    };
+    let real = match fs::canonicalize(state) {
+        Ok(p) => p.display().to_string(),
+        Err(e) => format!("unresolved ({e})"),
+    };
+    [
+        look("state", state),
+        look("logs", &state.join("logs")),
+        look("receipts", &state.join("receipts.jsonl")),
+        look("status", &state.join("status.json")),
+        format!("real {real}"),
+    ].join(", ")
+}
+
 /// Wait without writing to the chain until the drive answers again (or `down` is asked).
 fn wait_for_drive(state: &Path) -> Hold {
     let t0 = Instant::now();
@@ -125,7 +148,9 @@ fn up(cfg: Config) -> i32 {
     let mut last_all_up: Option<bool> = None;
     loop {
         let t0 = Instant::now();
-        let step = sup.tick().and_then(|_| sup.service_requests());
+        // Which half failed, for the fatal line: the room tick or the verify queue.
+        let mut stage = "tick";
+        let step = sup.tick().and_then(|_| { stage = "requests"; sup.service_requests() });
         match step {
             Ok(()) => {
                 let now_up = sup.status().all_up();
@@ -157,7 +182,17 @@ fn up(cfg: Config) -> i32 {
                 last_all_up = None;
                 continue;
             }
-            Err(e) => { slog(&state, &format!("tick failed, stopping (chain must not drift): {e}")); let _ = sup.shutdown_fatal(&format!("tick failed: {e}")); return 74; }
+            Err(e) => {
+                // Same stop as before; the reason now carries the stage and a probe,
+                // and reaches the phone through the watchdog line (status.fatal).
+                let why = format!("tick failed ({stage}): {e} [probe: {}]", probe_state(&state));
+                slog(&state, &format!("tick failed, stopping (chain must not drift): {e} ({stage}) [probe: {}]", probe_state(&state)));
+                let _ = sup.shutdown_fatal(&why);
+                // The first line is lost when the log folder itself was unreachable;
+                // say it again once the rooms are down (the path is often back by then).
+                slog(&state, &format!("fatal stop recorded: {why}; probe now: {}", probe_state(&state)));
+                return 74;
+            }
         }
         if stop_file(&state).exists() {
             slog(&state, "down requested");
@@ -260,4 +295,24 @@ fn down(cfg: &Config) -> i32 {
     }
     eprintln!("atrium: supervisor did not acknowledge in 15s");
     1
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    #[test]
+    fn probe_names_each_path_and_says_ok_or_the_error() {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("target").join("test-sandbox").join(format!("probe-{}-{}", std::process::id(), now_unix()));
+        fs::create_dir_all(d.join("logs")).unwrap();
+        fs::write(d.join("receipts.jsonl"), b"").unwrap();
+        let p = probe_state(&d);
+        assert!(p.contains("state ok") && p.contains("logs ok") && p.contains("receipts ok"), "{p}");
+        assert!(p.contains("status ") && !p.contains("status ok"), "missing status.json must show its path and error: {p}");
+        assert!(p.contains("real "), "{p}");
+        let gone = d.join("no-such-state");
+        let q = probe_state(&gone);
+        assert!(q.contains("no-such-state") && q.contains("unresolved"), "{q}");
+        let _ = fs::remove_dir_all(&d);
+    }
 }
