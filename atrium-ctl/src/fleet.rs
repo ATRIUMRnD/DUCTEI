@@ -644,22 +644,45 @@ pub fn parse_command(text: &str) -> Option<Vec<String>> {
 /// Read-only on the audit file. The cursor is a byte offset kept in
 /// `cursor_file`: the first run starts at the end (no flood of history), a
 /// file that shrank (rotated) restarts at 0, and only whole lines are taken.
+/// A line pages only when its own `event` field is one of PAGE_EVENTS. Matching
+/// the word anywhere in the line paged on tool calls whose arguments merely
+/// mentioned it (a memory note about these very alerts), so it is never done.
 pub fn mcp_audit_alerts(audit: &std::path::Path, cursor_file: &std::path::Path) -> Vec<String> {
-    // Filter on the FULL line (the ua field sits at the end, past any display cut), then truncate.
     tail_new_full(audit, cursor_file).into_iter()
-        .filter(|l| l.contains("unauthorized") && !is_own_probe(l))
-        .map(|l| l.chars().take(300).collect())
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(&l).ok())
+        .filter(|v| v["event"].as_str().is_some_and(|e| PAGE_EVENTS.contains(&e)) && !is_own_probe(v))
+        .map(|v| alert_line(&v))
         .collect()
+}
+
+/// Audit events that page the phone: a request turned away for a missing or wrong token.
+pub const PAGE_EVENTS: &[&str] = &["unauthorized", "gpu_unauthorized"];
+/// Chain bookkeeping that means nothing on a phone screen (it stays in the audit chain).
+const ALERT_SKIP_KEYS: &[&str] = &["event", "hash", "prev", "ts"];
+/// Each field is capped on its own, so a long user agent can no longer push
+/// the rest of the hit off the end. The message as a whole is never cut;
+/// `split_message` sends it in parts when it is long.
+pub const ALERT_VALUE_CHARS: usize = 200;
+
+/// One readable line per hit: "unauthorized | method: POST | remote: ... | ua: ...".
+pub fn alert_line(v: &serde_json::Value) -> String {
+    let mut parts = vec![v["event"].as_str().unwrap_or("?").to_string()];
+    if let Some(m) = v.as_object() {
+        for (k, val) in m {
+            if ALERT_SKIP_KEYS.contains(&k.as_str()) { continue; }
+            let s = match val { serde_json::Value::String(s) => s.clone(), other => other.to_string() };
+            parts.push(format!("{k}: {}", s.chars().take(ALERT_VALUE_CHARS).collect::<String>()));
+        }
+    }
+    parts.join(" | ")
 }
 
 /// Our own funnel watchdog (xing-pc-mcp\funnel-watchdog.ps1) probes /mcp every
 /// 5 min without a token on purpose (a 401 proves the endpoint is alive). Those
 /// hits stay in the audit chain; they just don't page the phone.
 pub const OWN_PROBE_UA: &str = "atrium-funnel-watchdog/";
-fn is_own_probe(line: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(line).ok()
-        .and_then(|v| v["ua"].as_str().map(|u| u.starts_with(OWN_PROBE_UA)))
-        .unwrap_or(false)
+fn is_own_probe(v: &serde_json::Value) -> bool {
+    v["ua"].as_str().is_some_and(|u| u.starts_with(OWN_PROBE_UA))
 }
 
 /// Every new whole line of `file` since the cursor (same cursor rules as above).
@@ -920,8 +943,9 @@ impl Fleet {
             if let Some(a) = &self.fc.mcp_audit {
                 let hits = mcp_audit_alerts(a, &self.dir.join("mcp-audit-cursor"));
                 if !hits.is_empty() {
-                    let mut msg = format!("ALERT xing-pc-mcp: {} unauthorized request(s) on the public /mcp endpoint\n", hits.len());
-                    for h in hits.iter().take(5) { msg += h; msg.push('\n'); }
+                    let mut msg = format!("ALERT xing-pc-mcp: {} refused request(s) on the public /mcp endpoint (no or wrong token)\n", hits.len());
+                    for h in hits.iter().take(5) { msg += h; msg.push_str("\n\n"); }
+                    if hits.len() > 5 { msg += &format!("(+{} more in the audit chain)\n", hits.len() - 5); }
                     tg_send(&tok, chat, &msg);
                     self.record("alert: mcp unauthorized", false, &msg);
                 }
@@ -1285,6 +1309,22 @@ mod tests {
         let mut f = fs::OpenOptions::new().append(true).open(&a).unwrap();
         std::io::Write::write_all(&mut f, real.as_bytes()).unwrap();
         assert!(mcp_audit_alerts(&a, &c).is_empty(), "long own-probe line must be skipped");
+        // A tool call whose arguments only mention the word never pages (Nov 24, 2026:
+        // memory notes about these alerts were paged as refused requests).
+        let call = "{\"args\":{\"text\":\"logging for unauthorized requests\"},\"event\":\"call\",\"tool\":\"memory_add\"}\n";
+        let mut f = fs::OpenOptions::new().append(true).open(&a).unwrap();
+        std::io::Write::write_all(&mut f, call.as_bytes()).unwrap();
+        assert!(mcp_audit_alerts(&a, &c).is_empty(), "a mention in args is not an alert");
+        // A long user agent no longer hides the fields after it; bookkeeping is dropped.
+        let ua = format!("Mozilla/5.0 {}", "x".repeat(400));
+        let hit = format!("{{\"auth\":\"none\",\"event\":\"unauthorized\",\"funnel\":true,\"hash\":\"{pad}\",\"ua\":\"{ua}\",\"zz\":\"last\"}}\n");
+        let mut f = fs::OpenOptions::new().append(true).open(&a).unwrap();
+        std::io::Write::write_all(&mut f, hit.as_bytes()).unwrap();
+        let hits = mcp_audit_alerts(&a, &c);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].starts_with("unauthorized | auth: none | funnel: true | ua: Mozilla/5.0"), "{}", hits[0]);
+        assert!(hits[0].ends_with("zz: last") && !hits[0].contains("hash"), "{}", hits[0]);
+        assert!(hits[0].chars().count() < 300, "each value is capped: {}", hits[0].chars().count());
     }
 
     // ---- health + healer: each test breaks something on purpose and checks the answer ----
