@@ -9,7 +9,7 @@ license = "Apache-2.0"
 # Channel/spool path, so "no network available" degrades by construction
 # rather than by runtime detection.
 net = []
-grpc = ["net", "dep:tonic", "dep:prost", "dep:tokio", "dep:tonic-build", "dep:protoc-bin-vendored"]
+grpc = ["net", "dep:tonic", "dep:tonic-prost", "dep:prost", "dep:tokio", "dep:tonic-prost-build", "dep:protoc-bin-vendored"]
 quic = ["net", "dep:quinn", "dep:rustls", "dep:rcgen", "dep:tokio"]
 # Post-quantum transport crypto lives in QFLTL's qfltl-crypto (used by
 # ductei-sync --features qfltl); the unused `pq` wrapper was removed so the
@@ -18,8 +18,10 @@ quic = ["net", "dep:quinn", "dep:rustls", "dep:rcgen", "dep:tokio"]
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tonic = { version = "0.11", optional = true }
-prost = { version = "0.12", optional = true }
+# tonic 0.14 runs on hyper 1 and h2 0.4 (h2 0.3 has RUSTSEC-2026-0258 with no 0.3 fix).
+tonic = { version = "0.14", optional = true }
+tonic-prost = { version = "0.14", optional = true }
+prost = { version = "0.14", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "time"], optional = true }
 quinn = { version = "0.11", optional = true }
 rustls = { version = "0.23", features = ["ring"], optional = true }
@@ -36,7 +38,7 @@ path = "src/bin/ductei-node.rs"
 required-features = ["net"]
 
 [build-dependencies]
-tonic-build = { version = "0.11", optional = true }
+tonic-prost-build = { version = "0.14", optional = true }
 protoc-bin-vendored = { version = "3", optional = true }
 
 [dev-dependencies]

@@ -977,36 +977,67 @@ mod keystore {
 
 #[cfg(feature = "sign")]
 mod pq {
+    //! ML-DSA (FIPS 204) through RustCrypto's `ml-dsa`. Secret keys stay in the FIPS 204
+    //! expanded form (4032 bytes for ML-DSA-65, 4896 for ML-DSA-87), the format the gate has
+    //! always stored, so keys made before the swap from pqcrypto-mldsa load unchanged.
+    #![allow(deprecated)] // from_expanded / to_expanded: kept on purpose for that stored format
     use super::Scheme;
-    use pqcrypto_traits::sign::{DetachedSignature as _, PublicKey as _, SecretKey as _};
+    use ml_dsa::{EncodedSignature, EncodedVerifyingKey, ExpandedSigningKey, ExpandedSigningKeyBytes, MlDsa65, MlDsa87, MlDsaParams, Signature, VerifyingKey};
+    use zeroize::Zeroize;
 
-    macro_rules! with_scheme {
-        ($scheme:expr, $m:ident, $body:block) => {
-            match $scheme {
-                Scheme::MlDsa65 => { use pqcrypto_mldsa::mldsa65 as $m; $body }
-                Scheme::MlDsa87 => { use pqcrypto_mldsa::mldsa87 as $m; $body }
-                Scheme::None => unreachable!("no pq scheme"),
-            }
-        };
+    /// ML-DSA.Sign with an empty context string: M' = 0x00 || len(ctx) = 0x00 || M
+    /// (FIPS 204, Algorithm 2). Matches what pqcrypto-mldsa signed.
+    const EMPTY_CTX: [u8; 2] = [0, 0];
+
+    fn random32() -> [u8; 32] {
+        let mut b = [0u8; 32];
+        getrandom::getrandom(&mut b).expect("OS randomness");
+        b
+    }
+
+    fn keypair_p<P: MlDsaParams>() -> (Vec<u8>, Vec<u8>) {
+        let mut seed = random32();
+        let sk = ExpandedSigningKey::<P>::from_seed(&seed.into());
+        seed.zeroize();
+        (sk.verifying_key().encode().to_vec(), sk.to_expanded().to_vec())
+    }
+
+    fn sign_p<P: MlDsaParams>(sk: &[u8], msg: &[u8]) -> Vec<u8> {
+        let bytes = <&ExpandedSigningKeyBytes<P>>::try_from(sk).expect("stored secret key is well-formed");
+        let sk = ExpandedSigningKey::<P>::from_expanded(bytes);
+        // Hedged signing (fresh randomness for every signature), the FIPS 204 default.
+        let mut rnd = random32();
+        let sig = sk.sign_internal(&[&EMPTY_CTX, msg], &rnd.into());
+        rnd.zeroize();
+        sig.encode().to_vec()
+    }
+
+    fn verify_p<P: MlDsaParams>(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        let (Ok(pk), Ok(sig)) = (<&EncodedVerifyingKey<P>>::try_from(pk), <&EncodedSignature<P>>::try_from(sig)) else { return false };
+        let Some(sig) = Signature::<P>::decode(sig) else { return false };
+        VerifyingKey::<P>::decode(pk).verify_with_context(msg, b"", &sig)
     }
 
     pub fn keypair(scheme: Scheme) -> (Vec<u8>, Vec<u8>) {
-        with_scheme!(scheme, m, {
-            let (pk, sk) = m::keypair();
-            (pk.as_bytes().to_vec(), sk.as_bytes().to_vec())
-        })
+        match scheme {
+            Scheme::MlDsa65 => keypair_p::<MlDsa65>(),
+            Scheme::MlDsa87 => keypair_p::<MlDsa87>(),
+            Scheme::None => unreachable!("no pq scheme"),
+        }
     }
     pub fn sign(scheme: Scheme, sk: &[u8], msg: &[u8]) -> Vec<u8> {
-        with_scheme!(scheme, m, {
-            let sk = m::SecretKey::from_bytes(sk).expect("stored secret key is well-formed");
-            m::detached_sign(msg, &sk).as_bytes().to_vec()
-        })
+        match scheme {
+            Scheme::MlDsa65 => sign_p::<MlDsa65>(sk, msg),
+            Scheme::MlDsa87 => sign_p::<MlDsa87>(sk, msg),
+            Scheme::None => unreachable!("no pq scheme"),
+        }
     }
     pub fn verify(scheme: Scheme, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
-        with_scheme!(scheme, m, {
-            let (Ok(pk), Ok(sig)) = (m::PublicKey::from_bytes(pk), m::DetachedSignature::from_bytes(sig)) else { return false };
-            m::verify_detached_signature(&sig, msg, &pk).is_ok()
-        })
+        match scheme {
+            Scheme::MlDsa65 => verify_p::<MlDsa65>(pk, msg, sig),
+            Scheme::MlDsa87 => verify_p::<MlDsa87>(pk, msg, sig),
+            Scheme::None => false,
+        }
     }
 }
 

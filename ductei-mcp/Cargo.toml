@@ -8,7 +8,7 @@ description = "ductei-mcp-gate: a scoped, persisted, receipt-signing stdio gatew
 [features]
 # ML-DSA receipt signing (FIPS 204). Off by default so the gate builds with
 # no PQ crates; receipts are still hash-chained, just unsigned (scheme = "none").
-sign = ["dep:pqcrypto-mldsa", "dep:pqcrypto-traits"]
+sign = ["dep:ml-dsa"]
 # Encrypt and mutually authenticate anchor pushes (anchor.encrypt = true) with the
 # QFLTL v3 handshake from ductei-sync. Off by default so the gate still builds
 # with no PQ crates; when a config asks for encryption and this is off, the gate
@@ -24,10 +24,10 @@ sha2 = "0.10"
 getrandom = "0.2"
 zeroize = "1"
 ductei-sync = { path = "../ductei-sync", features = ["qfltl"], optional = true }
-# avx2 is left off on purpose: RUSTSEC-2026-0586 (the AVX2 verifier accepts signatures
-# FIPS 204 rejects on x86_64 Linux and macOS). The reference path is used instead.
-pqcrypto-mldsa = { version = "0.1", optional = true, default-features = false, features = ["std", "neon"] }
-pqcrypto-traits = { version = "0.3", optional = true }
+# Pure-Rust ML-DSA (FIPS 204) from RustCrypto. It replaced pqcrypto-mldsa, whose PQClean
+# upstream is archived (RUSTSEC-2026-0166) and whose AVX2 verifier had RUSTSEC-2026-0586.
+# Same FIPS 204 byte encodings, so older receipts still verify and stored keys still load.
+ml-dsa = { version = "0.1.2", optional = true, default-features = false, features = ["zeroize"] }
 
 [target.'cfg(windows)'.dependencies]
 # DPAPI (Data Protection API) wrapping of the signing key, user-scoped.
