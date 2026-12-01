@@ -2017,7 +2017,7 @@ mod tests {
             pin_key(root, PinRole::Client, "gate", gate_pub, false).unwrap();
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = l.local_addr().unwrap().to_string();
-            let public = kp.public_bytes();
+            let public = kp.public_bytes().to_vec();
             let policy = ScopePolicy::new().allow(&anchor_scope("t"));
             let h = std::thread::spawn(move || {
                 serve_qfltl(&state, l, policy, &["127.0.0.1".parse().unwrap()], Some(1), &kp, |_, _| {})
@@ -2060,7 +2060,7 @@ mod tests {
             let (addr, _server_pub, h) = serve_one(&d.join("peer"), &gate_kp.public_bytes());
             let other_root = d.join("other");
             fs::create_dir_all(&other_root).unwrap();
-            let impostor = load_or_generate_identity(&other_root).unwrap().public_bytes();
+            let impostor = load_or_generate_identity(&other_root).unwrap().public_bytes().to_vec();
             pin_key(&gate_root, PinRole::Server, &addr, &impostor, false).unwrap();
             let err = push_envelope_qfltl(&gate_root, &addr, &env, std::time::Duration::from_secs(3), &d.join("outbox.jsonl"), false).unwrap_err();
             assert!(err.contains("handshake"), "{err}");
