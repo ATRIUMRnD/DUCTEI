@@ -1,18 +1,19 @@
 //! QFLTL-encrypted, mutually authenticated transport for ductei-sync.
 //!
-//! Wraps a TCP connection with QFLTL's post-quantum session crypto
-//! (ML-KEM-768 + HKDF-SHA256 + AES-256-GCM, see the standalone
+//! Wraps a TCP connection with QFLTL's hybrid post-quantum session crypto
+//! (X25519 + ML-KEM-1024, HKDF-SHA384, AES-256-GCM, see the standalone
 //! `qfltl-crypto` crate) underneath DUCTEI's existing length-prefixed JSON
 //! framing (`ductei_core::transport`). It sits on top of, not instead of,
 //! Tailscale/WireGuard and the `--allow-ip` list.
 //!
 //! # Identity and pinning
-//! Each node has a persistent ML-KEM-768 keypair, stored as a 64-byte seed in
+//! Each node keeps one 64-byte identity seed, stored in
 //! `<state>/qfltl/identity.seed.dpapi` on Windows (DPAPI-wrapped) or
 //! `<state>/qfltl/identity.seed` (mode 0600) elsewhere, generated on first
-//! use. Its public key is published at `<state>/qfltl/identity.pub`.
-//! Peers' public keys are pinned by ROLE, copied out of band and checked by
-//! fingerprint, like SSH known_hosts:
+//! use. Its X25519 + ML-KEM-1024 identity is derived from that seed (the same
+//! derivation as QFLTL blast), and the 1600-byte public key is published at
+//! `<state>/qfltl/identity.pub`. Peers' public keys are pinned by ROLE,
+//! copied out of band and checked by fingerprint, like SSH known_hosts:
 //! - `<state>/qfltl/known_servers/<peer>.pub`: servers this node pushes to,
 //!   looked up by the exact `--peer` string it dials;
 //! - `<state>/qfltl/known_clients/<label>.pub`: clients this node's serve
@@ -20,24 +21,30 @@
 //!
 //! A key pinned as a server is never accepted as a client, and the reverse.
 //! The pre-split `known_peers/` directory is ignored (the CLI warns).
-//! Re-pinning a name to a different key needs an explicit `replace`.
+//! Re-pinning a name to a different key needs an explicit `replace`. Old
+//! 1184-byte ML-KEM-768 pins from v3 are refused with a message saying so.
 //!
-//! # Handshake v3 (one per TCP connection)
+//! # Handshake v4 (one per TCP connection)
 //! ```text
-//! C -> S: [u32 len]["QFLTLv3\0"][client fp, 32B][ct1 = Encaps(server_pk)][ek_e]
-//! S -> C: [u32 len][ct2 = Encaps(client_pk)][ct3 = Encaps(ek_e)]
-//! keys  = HKDF(salt = SHA256(label|magic|fp_c|fp_s|ct1|ek_e|ct2|ct3),
-//!              ikm = ss1|ss2|ss3)  -> one key per direction (c2s, s2c)
-//! client wipes dk_e as soon as it has decapsulated ct3
+//! C -> S: [u32 len]["QFLTLv4\0"][client fp, 32B][E_c, 1600B][ct1 = Encaps(server kem)]
+//! S -> C: [u32 len][e_s, 32B][ct2 = Encaps(client kem)][ct3 = Encaps(E_c kem)]
+//! secrets = ss1 | ss2 | ss3 | x1 = DH(E_c, server) | x2 = DH(e_s, client)
+//!           | x3 = DH(e_s, E_c) [| link pre-shared key]
+//! keys    = HKDF-SHA384(salt over label, psk flag, magic, fp_c, fp_s, E_c,
+//!           ct1, the whole reply) -> one key per direction (c2s, s2c)
 //! S -> C: record "qfltl-ok-s"   (server proves it holds the pinned key)
 //! C -> S: record "qfltl-ok-c"   (client proves it holds its private key)
 //! ```
-//! Only the real server can recover ss1 and only the real client can recover
-//! ss2, which authenticates both ends. ss3 comes from a fresh ML-KEM keypair
-//! (`ek_e`/`dk_e`) the client makes for this one connection and wipes right
-//! after use (ml-kem's `zeroize` feature is on in qfltl-crypto), so
-//! recorded traffic stays sealed even if BOTH long-term identity keys leak
-//! later: forward secrecy. The client sends nothing but the hello until the server has proven
+//! E_c is a one-time X25519 + ML-KEM-1024 key the client makes per
+//! connection and e_s a one-time X25519 key from the server; both are wiped
+//! after use, so recorded traffic stays sealed even if BOTH long-term
+//! identities leak later (forward secrecy on both the classical and the
+//! post-quantum side). Each of ss1..ss3 and x1..x3 is a separate leg: breaking
+//! X25519 alone or ML-KEM alone does not open a session. With
+//! `QFLTL_LINK_PSK` (a 32-byte file carried by hand, `qfltl-seal pskgen`)
+//! set on both ends it is mixed in too; a mismatch fails key confirmation.
+//!
+//! The client sends nothing but the hello until the server has proven
 //! itself, and the server hands the connection to `serve_stream` (and relaxes
 //! its handshake timeout) only after the client has proven itself, so an
 //! unauthenticated connection can hold the one-at-a-time server for at most
@@ -52,7 +59,8 @@
 //! The nonce is a per-direction sequence number that both ends count and
 //! never sends, so replayed, reordered, dropped or reflected records fail to
 //! open. The JSON envelope format inside is unchanged, so Qallow byte-compat
-//! is unaffected. v3 does not interoperate with v2: upgrade both ends.
+//! is unaffected. v4 does not interoperate with v3: a v3 peer is refused with
+//! a message naming it. Upgrade every node, then re-pin the new identity.pub.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -60,13 +68,30 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use qfltl_crypto::{encapsulate, fingerprint, KemKeypair, Role, SecureChannel, PUBLIC_KEY_LEN};
+use qfltl_crypto::blast_hybrid::{self, HybridKeypair};
+use qfltl_crypto::seal2::{mlkem1024_encapsulate, x25519_public_of, MLKEM1024_CT_LEN, PUBLIC_LEN};
+use qfltl_crypto::{blast, KemKeypair, Role, SecureChannel};
 
-const HS_MAGIC: &[u8; 8] = b"QFLTLv3\0";
+/// Fingerprint of a hybrid public key (what `key-pin` prints).
+pub fn fingerprint(public: &[u8]) -> [u8; 32] {
+    blast_hybrid::fingerprint(public)
+}
+
+const HS_MAGIC: &[u8; 8] = b"QFLTLv4\0";
+/// The v3 (ML-KEM-768 only) magic, recognised only to refuse it by name.
+const HS_MAGIC_V3: &[u8; 8] = b"QFLTLv3\0";
+const HS_LABEL: &[u8] = b"qfltl ductei-sync handshake v4";
 const CONFIRM_SERVER: &[u8] = b"qfltl-ok-s";
 const CONFIRM_CLIENT: &[u8] = b"qfltl-ok-c";
-/// ML-KEM-768 ciphertext length; a hello of any other size is refused.
-const ML_KEM_768_CT_LEN: usize = 1088;
+/// ML-KEM-1024 ciphertext length.
+const CT_LEN: usize = MLKEM1024_CT_LEN;
+/// Length of an old v3 ML-KEM-768 public key, recognised only to refuse it.
+const V3_PUBLIC_LEN: usize = qfltl_crypto::PUBLIC_KEY_LEN;
+/// Size of a v3 server reply (two ML-KEM-768 ciphertexts).
+const V3_REPLY_LEN: usize = 2 * 1088;
+const V3_PEER_CLIENT: &str = "the client runs ductei-sync QFLTL v3 (ML-KEM-768 only); this node speaks v4 (X25519 + ML-KEM-1024): upgrade it and re-pin its new identity.pub";
+const V3_PEER_SERVER: &str = "the server answered with a QFLTL v3 (ML-KEM-768 only) reply; this node speaks v4 (X25519 + ML-KEM-1024): upgrade it and re-pin its new identity.pub";
+const V3_PIN: &str = "pinned key is an old 1184-byte ML-KEM-768 (v3) key: that machine needs the v4 upgrade; pin its new 1600-byte identity.pub";
 /// A connected peer that does not finish the whole handshake (including the
 /// client's proof) in this long is dropped.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -288,7 +313,7 @@ fn read_identity(dir: &Path) -> io::Result<Option<KemKeypair>> {
 /// a fresh state dir end up with ONE identity, not two that overwrite each
 /// other. A legacy plaintext `identity.seed` is migrated to the
 /// DPAPI-wrapped file and removed on Windows.
-pub fn load_or_generate_identity(state_dir: impl AsRef<Path>) -> io::Result<KemKeypair> {
+pub fn load_or_generate_identity(state_dir: impl AsRef<Path>) -> io::Result<HybridKeypair> {
     use zeroize::Zeroizing;
 
     let dir = qfltl_dir(state_dir.as_ref());
@@ -311,8 +336,9 @@ pub fn load_or_generate_identity(state_dir: impl AsRef<Path>) -> io::Result<KemK
             }
         }
     };
-    publish_public_key(&state_dir, &kp)?;
-    Ok(kp)
+    let id = blast_hybrid::identity_from_seed(&kp);
+    publish_public_key(&state_dir, &id)?;
+    Ok(id)
 }
 
 /// Path to this node's own public key, for handing to peers.
@@ -321,14 +347,14 @@ pub fn public_key_path(state_dir: impl AsRef<Path>) -> PathBuf {
 }
 
 /// Write this node's public key out so it can be handed to peers.
-pub fn publish_public_key(state_dir: impl AsRef<Path>, kp: &KemKeypair) -> io::Result<()> {
+pub fn publish_public_key(state_dir: impl AsRef<Path>, kp: &HybridKeypair) -> io::Result<()> {
     fs::create_dir_all(qfltl_dir(state_dir.as_ref()))?;
     let path = public_key_path(&state_dir);
     let public = kp.public_bytes();
     if fs::read(&path).is_ok_and(|cur| cur == public) {
         return Ok(());
     }
-    write_replace(&path, &public)
+    write_replace(&path, public)
 }
 
 /// Lowercase hex of a key fingerprint, for humans to compare across machines.
@@ -338,7 +364,7 @@ pub fn fingerprint_hex(fp: &[u8; 32]) -> String {
 
 /// Pin a peer's public key under `name` in the `role` store (for a server
 /// you dial, `name` must be the exact `--peer` string). Rejects anything
-/// that isn't an ML-KEM-768 public key. Re-pinning the same key is a no-op;
+/// that isn't a 1600-byte X25519 + ML-KEM-1024 public key. Re-pinning the same key is a no-op;
 /// pinning a DIFFERENT key over an existing pin is refused unless `replace`
 /// is set, so a swapped key file can't silently take over a name. Returns
 /// the new key's fingerprint.
@@ -349,10 +375,13 @@ pub fn pin_key(
     public: &[u8],
     replace: bool,
 ) -> io::Result<[u8; 32]> {
-    if public.len() != PUBLIC_KEY_LEN {
+    if public.len() == V3_PUBLIC_LEN {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, V3_PIN));
+    }
+    if public.len() != PUBLIC_LEN {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("not a QFLTL public key ({} bytes, expected {PUBLIC_KEY_LEN})", public.len()),
+            format!("not a QFLTL v4 public key ({} bytes, expected {PUBLIC_LEN})", public.len()),
         ));
     }
     let fp = fingerprint(public);
@@ -404,7 +433,7 @@ pub fn load_pinned_clients(state_dir: impl AsRef<Path>) -> io::Result<Vec<Vec<u8
         let path = entry?.path();
         if path.extension().is_some_and(|x| x == "pub") {
             let bytes = fs::read(&path)?;
-            if bytes.len() == PUBLIC_KEY_LEN {
+            if bytes.len() == PUBLIC_LEN {
                 keys.push(bytes);
             }
         }
@@ -446,13 +475,17 @@ fn denied(e: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, e)
 }
 
-/// Size of the client hello: magic, fingerprint, ct1, ephemeral public key.
-const HELLO_LEN: usize = 8 + 32 + ML_KEM_768_CT_LEN + PUBLIC_KEY_LEN;
-/// Size of the server reply: ct2 then ct3.
-const REPLY_LEN: usize = 2 * ML_KEM_768_CT_LEN;
+/// Size of the client hello: magic, fingerprint, one-time hybrid key, ct1.
+const HELLO_LEN: usize = 8 + 32 + PUBLIC_LEN + CT_LEN;
+/// Size of the server reply: e_s, ct2, ct3.
+const REPLY_LEN: usize = 32 + 2 * CT_LEN;
 
-fn transcript(fp_c: &[u8], fp_s: &[u8], ct1: &[u8], ek_e: &[u8], ct2: &[u8], ct3: &[u8]) -> Vec<u8> {
-    [HS_MAGIC.as_slice(), fp_c, fp_s, ct1, ek_e, ct2, ct3].concat()
+fn transcript<'a>(fp_c: &'a [u8], fp_s: &'a [u8], e_c: &'a [u8], ct1: &'a [u8], reply: &'a [u8]) -> [&'a [u8]; 6] {
+    [HS_MAGIC.as_slice(), fp_c, fp_s, e_c, ct1, reply]
+}
+
+fn x_of(public: &[u8]) -> io::Result<[u8; 32]> {
+    x25519_public_of(public).map_err(invalid)
 }
 
 fn send_record(w: &mut impl Write, ch: &mut SecureChannel, data: &[u8]) -> io::Result<()> {
@@ -466,52 +499,83 @@ fn recv_record(r: &mut impl Read, ch: &mut SecureChannel, max_len: usize) -> io:
     ch.open(&rec).map_err(invalid)
 }
 
+/// The link pre-shared key named by `QFLTL_LINK_PSK`, if any.
+pub fn link_psk() -> io::Result<Option<blast::LinkPsk>> {
+    blast::link_psk_from_env()
+}
+
 /// Client side: mutually authenticated handshake against the server's pinned
-/// public key, using this node's own `identity`. Returns only after the
-/// server has proven it holds the pinned key and this side has sent its own
-/// proof, so nothing but the hello is ever sent to an impostor.
+/// public key, using this node's own `identity`, with the link pre-shared key
+/// from `QFLTL_LINK_PSK` if set. Returns only after the server has proven it
+/// holds the pinned key and this side has sent its own proof, so nothing but
+/// the hello is ever sent to an impostor.
 pub fn client_handshake<S: Read + Write>(
     stream: S,
-    identity: &KemKeypair,
+    identity: &HybridKeypair,
     pinned_server_public: &[u8],
 ) -> io::Result<EncryptedStream<S>> {
-    client_handshake_as(stream, identity, identity.fingerprint(), pinned_server_public)
+    let psk = link_psk()?;
+    client_handshake_psk(stream, identity, pinned_server_public, psk.as_deref())
+}
+
+/// [`client_handshake`] with an explicit link pre-shared key.
+pub fn client_handshake_psk<S: Read + Write>(
+    stream: S,
+    identity: &HybridKeypair,
+    pinned_server_public: &[u8],
+    psk: Option<&[u8; 32]>,
+) -> io::Result<EncryptedStream<S>> {
+    client_handshake_as(stream, identity, identity.fingerprint(), pinned_server_public, psk)
 }
 
 /// `claimed_fp` is split out only so tests can play an impostor that claims
 /// a pinned client's fingerprint without holding its private key.
 fn client_handshake_as<S: Read + Write>(
     mut stream: S,
-    identity: &KemKeypair,
+    identity: &HybridKeypair,
     claimed_fp: [u8; 32],
     pinned_server_public: &[u8],
+    psk: Option<&[u8; 32]>,
 ) -> io::Result<EncryptedStream<S>> {
+    if pinned_server_public.len() == V3_PUBLIC_LEN {
+        return Err(invalid(V3_PIN));
+    }
     let fp_s = fingerprint(pinned_server_public);
-    let (ct1, ss1) = encapsulate(pinned_server_public).map_err(invalid)?;
-    // Fresh per-connection keypair: the forward-secrecy half of the key.
-    let ephemeral = KemKeypair::generate();
-    let ek_e = ephemeral.public_bytes();
-    let hello = [HS_MAGIC.as_slice(), &claimed_fp, &ct1, &ek_e].concat();
+    let (ct1, ss1) = mlkem1024_encapsulate(pinned_server_public).map_err(invalid)?;
+    // Fresh per-connection X25519 + ML-KEM-1024 key: the forward-secrecy half.
+    let ephemeral = HybridKeypair::generate();
+    let e_c = ephemeral.public_bytes().to_vec();
+    let x1 = ephemeral.x25519_with(&x_of(pinned_server_public)?).map_err(invalid)?;
+    let hello = [HS_MAGIC.as_slice(), &claimed_fp, &e_c, &ct1].concat();
     write_raw_frame(&mut stream, &hello)?;
     stream.flush()?;
 
     let reply = read_raw_frame(&mut stream, 8192)?;
-    if reply.len() != REPLY_LEN {
-        return Err(invalid("not a QFLTL v3 handshake reply"));
+    if reply.len() == V3_REPLY_LEN {
+        return Err(invalid(V3_PEER_SERVER));
     }
-    let (ct2, ct3) = reply.split_at(ML_KEM_768_CT_LEN);
-    let ss2 = identity.decapsulate(ct2).map_err(invalid)?;
-    let ss3 = ephemeral.decapsulate(ct3).map_err(invalid)?;
-    drop(ephemeral); // dk_e is wiped here; nothing can recover ss3 later
-    let mut ch = SecureChannel::from_handshake(
+    if reply.len() != REPLY_LEN {
+        return Err(invalid("not a QFLTL v4 handshake reply"));
+    }
+    let mut e_s = [0u8; 32];
+    e_s.copy_from_slice(&reply[..32]);
+    let (ct2, ct3) = reply[32..].split_at(CT_LEN);
+    let ss2 = identity.mlkem_decapsulate(ct2).map_err(invalid)?;
+    let ss3 = ephemeral.mlkem_decapsulate(ct3).map_err(invalid)?;
+    let x2 = identity.x25519_with(&e_s).map_err(invalid)?;
+    let x3 = ephemeral.x25519_with(&e_s).map_err(invalid)?;
+    drop(ephemeral); // E_c is wiped here; nothing can recover ss3 or x3 later
+    let mut ch = SecureChannel::from_hybrid(
         Role::Client,
-        &[&ss1[..], &ss2[..], &ss3[..]],
-        &transcript(&claimed_fp, &fp_s, &ct1, &ek_e, ct2, ct3),
+        HS_LABEL,
+        &transcript(&claimed_fp, &fp_s, &e_c, &ct1, &reply),
+        &[&ss1, &ss2, &ss3, &x1, &x2, &x3],
+        psk,
     )
     .map_err(invalid)?;
 
     let confirm = recv_record(&mut stream, &mut ch, 64).map_err(|_| {
-        denied("server failed QFLTL key confirmation (wrong server pin, this client not pinned there, or impostor)")
+        denied("server failed QFLTL key confirmation (wrong server pin, this client not pinned there, link pre-shared key differs, or impostor)")
     })?;
     if confirm != CONFIRM_SERVER {
         return Err(denied("bad QFLTL key confirmation"));
@@ -522,21 +586,36 @@ fn client_handshake_as<S: Read + Write>(
 
 /// Server side: accept a handshake only from a client whose key fingerprint
 /// matches one of `pinned_clients` AND that proves it holds the matching
-/// private key, using this node's own `identity`. The caller must have set
-/// a read timeout (see [`HANDSHAKE_TIMEOUT`]) on the socket.
+/// private key, using this node's own `identity` and the link pre-shared key
+/// from `QFLTL_LINK_PSK` if set. The caller must have set a read timeout (see
+/// [`HANDSHAKE_TIMEOUT`]) on the socket.
 pub fn server_handshake<S: Read + Write>(
-    mut stream: S,
-    identity: &KemKeypair,
+    stream: S,
+    identity: &HybridKeypair,
     pinned_clients: &[Vec<u8>],
 ) -> io::Result<EncryptedStream<S>> {
-    // Exact size: magic + fingerprint + ct1 + ephemeral public key.
+    let psk = link_psk()?;
+    server_handshake_psk(stream, identity, pinned_clients, psk.as_deref())
+}
+
+/// [`server_handshake`] with an explicit link pre-shared key.
+pub fn server_handshake_psk<S: Read + Write>(
+    mut stream: S,
+    identity: &HybridKeypair,
+    pinned_clients: &[Vec<u8>],
+    psk: Option<&[u8; 32]>,
+) -> io::Result<EncryptedStream<S>> {
     let hello = read_raw_frame(&mut stream, 8192)?;
+    if hello.len() >= 8 && &hello[..8] == HS_MAGIC_V3 {
+        return Err(invalid(V3_PEER_CLIENT));
+    }
+    // Exact size: magic + fingerprint + one-time hybrid key + ct1.
     if hello.len() != HELLO_LEN || &hello[..8] != HS_MAGIC {
-        return Err(invalid("not a QFLTL v3 handshake"));
+        return Err(invalid("not a QFLTL v4 handshake"));
     }
     let fp_c: [u8; 32] = hello[8..40].try_into().expect("32 bytes");
-    let ct1 = &hello[40..40 + ML_KEM_768_CT_LEN];
-    let ek_e = &hello[40 + ML_KEM_768_CT_LEN..];
+    let e_c = &hello[40..40 + PUBLIC_LEN];
+    let ct1 = &hello[40 + PUBLIC_LEN..];
 
     // An unpinned fingerprint runs the same exchange against a throwaway
     // key, so from outside it looks exactly like a wrong key (no pin oracle).
@@ -545,12 +624,12 @@ pub fn server_handshake<S: Read + Write>(
         match pinned_clients.iter().find(|k| fingerprint(k) == fp_c) {
             Some(k) => (k.as_slice(), true),
             None => {
-                decoy = KemKeypair::generate().public_bytes();
+                decoy = HybridKeypair::generate().public_bytes().to_vec();
                 (decoy.as_slice(), false)
             }
         };
 
-    let outcome = server_exchange(&mut stream, identity, &fp_c, ct1, ek_e, client_pub);
+    let outcome = server_exchange(&mut stream, identity, &fp_c, e_c, ct1, client_pub, psk);
     match (pinned, outcome) {
         (false, _) => Err(denied("client QFLTL key is not pinned")),
         (true, Ok(ch)) => Ok(EncryptedStream::new(stream, ch)),
@@ -560,23 +639,35 @@ pub fn server_handshake<S: Read + Write>(
 
 fn server_exchange<S: Read + Write>(
     stream: &mut S,
-    identity: &KemKeypair,
+    identity: &HybridKeypair,
     fp_c: &[u8; 32],
+    e_c: &[u8],
     ct1: &[u8],
-    ek_e: &[u8],
     client_pub: &[u8],
+    psk: Option<&[u8; 32]>,
 ) -> io::Result<SecureChannel> {
-    let ss1 = identity.decapsulate(ct1).map_err(invalid)?;
-    let (ct2, ss2) = encapsulate(client_pub).map_err(invalid)?;
-    // Rejects a malformed ephemeral key (ML-KEM encapsulation-key check).
-    let (ct3, ss3) = encapsulate(ek_e).map_err(invalid)?;
-    write_raw_frame(stream, &[ct2.as_slice(), &ct3].concat())?;
+    let ss1 = identity.mlkem_decapsulate(ct1).map_err(invalid)?;
+    let e_c_x = x_of(e_c)?;
+    // Refuses a weak X25519 point in the client's one-time key.
+    let x1 = identity.x25519_with(&e_c_x).map_err(invalid)?;
+    let (ct2, ss2) = mlkem1024_encapsulate(client_pub).map_err(invalid)?;
+    // Rejects a malformed one-time ML-KEM key (encapsulation-key check).
+    let (ct3, ss3) = mlkem1024_encapsulate(e_c).map_err(invalid)?;
+    let one_time = HybridKeypair::generate();
+    let e_s = x_of(one_time.public_bytes())?;
+    let x2 = one_time.x25519_with(&x_of(client_pub)?).map_err(invalid)?;
+    let x3 = one_time.x25519_with(&e_c_x).map_err(invalid)?;
+    drop(one_time);
+    let reply = [e_s.as_slice(), &ct2, &ct3].concat();
+    write_raw_frame(stream, &reply)?;
 
     let fp_s = identity.fingerprint();
-    let mut ch = SecureChannel::from_handshake(
+    let mut ch = SecureChannel::from_hybrid(
         Role::Server,
-        &[&ss1[..], &ss2[..], &ss3[..]],
-        &transcript(fp_c, &fp_s, ct1, ek_e, &ct2, &ct3),
+        HS_LABEL,
+        &transcript(fp_c, &fp_s, e_c, ct1, &reply),
+        &[&ss1, &ss2, &ss3, &x1, &x2, &x3],
+        psk,
     )
     .map_err(invalid)?;
     send_record(stream, &mut ch, CONFIRM_SERVER)?;
@@ -584,7 +675,7 @@ fn server_exchange<S: Read + Write>(
     // The client must prove it holds its private key before this connection
     // reaches serve_stream or gets a longer timeout.
     let proof = recv_record(stream, &mut ch, 64).map_err(|_| {
-        denied("client failed QFLTL key confirmation (impostor, wrong key, or silent past the handshake timeout)")
+        denied("client failed QFLTL key confirmation (impostor, wrong key, link pre-shared key differs, or silent past the handshake timeout)")
     })?;
     if proof != CONFIRM_CLIENT {
         return Err(denied("bad QFLTL client confirmation"));
@@ -733,10 +824,12 @@ pub fn serve_qfltl(
     policy: ductei_core::ScopePolicy,
     allow_ips: &[std::net::IpAddr],
     max_conns: Option<usize>,
-    identity: &KemKeypair,
+    identity: &HybridKeypair,
     on_conn: impl FnMut(std::net::SocketAddr, io::Result<usize>),
 ) -> io::Result<()> {
     let root = state.root().to_path_buf();
+    // Read once at start: a set but unreadable QFLTL_LINK_PSK stops serve here.
+    let psk = link_psk()?;
     crate::serve_with(
         state,
         listener,
@@ -748,7 +841,7 @@ pub fn serve_qfltl(
             let pinned = load_pinned_clients(&root)?;
             stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
             stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
-            let encrypted = server_handshake(stream, identity, &pinned)?;
+            let encrypted = server_handshake_psk(stream, identity, &pinned, psk.as_deref())?;
             encrypted.get_ref().set_read_timeout(Some(IDLE_TIMEOUT))?;
             encrypted.get_ref().set_write_timeout(Some(IDLE_TIMEOUT))?;
             ductei_core::transport::serve_stream(encrypted, ch)
@@ -771,8 +864,17 @@ mod tests {
     /// Run the server handshake on a thread against a real loopback socket
     /// and hand back the client end plus the server's result.
     fn with_server<T: Send + 'static>(
-        server_kp: KemKeypair,
+        server_kp: HybridKeypair,
         pinned_clients: Vec<Vec<u8>>,
+        after: impl FnOnce(EncryptedStream<TcpStream>) -> T + Send + 'static,
+    ) -> (TcpStream, std::thread::JoinHandle<io::Result<T>>) {
+        with_server_psk(server_kp, pinned_clients, None, after)
+    }
+
+    fn with_server_psk<T: Send + 'static>(
+        server_kp: HybridKeypair,
+        pinned_clients: Vec<Vec<u8>>,
+        psk: Option<[u8; 32]>,
         after: impl FnOnce(EncryptedStream<TcpStream>) -> T + Send + 'static,
     ) -> (TcpStream, std::thread::JoinHandle<io::Result<T>>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -780,7 +882,7 @@ mod tests {
         let h = std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            server_handshake(s, &server_kp, &pinned_clients).map(after)
+            server_handshake_psk(s, &server_kp, &pinned_clients, psk.as_ref()).map(after)
         });
         let c = TcpStream::connect(addr).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -797,19 +899,19 @@ mod tests {
 
     #[test]
     fn mutual_handshake_then_envelope_framing_roundtrips() {
-        let server_kp = KemKeypair::generate();
-        let client_kp = KemKeypair::generate();
-        let server_pub = server_kp.public_bytes();
+        let server_kp = HybridKeypair::generate();
+        let client_kp = HybridKeypair::generate();
+        let server_pub = server_kp.public_bytes().to_vec();
         let body = br#"{"scope":"brain.correction","id":"abc"}"#.to_vec();
 
-        let (c, h) = with_server(server_kp, vec![client_kp.public_bytes()], |mut s| {
+        let (c, h) = with_server(server_kp, vec![client_kp.public_bytes().to_vec()], |mut s| {
             let mut len = [0u8; 4];
             s.read_exact(&mut len).unwrap();
             let mut got = vec![0u8; u32::from_le_bytes(len) as usize];
             s.read_exact(&mut got).unwrap();
             got
         });
-        let mut client = client_handshake(c, &client_kp, &server_pub).expect("handshake");
+        let mut client = client_handshake_psk(c, &client_kp, &server_pub, None).expect("handshake");
         // mirrors write_frame's two writes (length prefix, then JSON body)
         client.write_all(&(body.len() as u32).to_le_bytes()).unwrap();
         client.write_all(&body).unwrap();
@@ -818,23 +920,23 @@ mod tests {
 
     #[test]
     fn wrong_server_pin_fails_before_client_sends_anything() {
-        let server_kp = KemKeypair::generate();
-        let client_kp = KemKeypair::generate();
-        let wrong = KemKeypair::generate().public_bytes();
-        let (c, h) = with_server(server_kp, vec![client_kp.public_bytes()], |_| ());
-        let err = client_handshake(c, &client_kp, &wrong).expect_err("must fail");
+        let server_kp = HybridKeypair::generate();
+        let client_kp = HybridKeypair::generate();
+        let wrong = HybridKeypair::generate().public_bytes().to_vec();
+        let (c, h) = with_server(server_kp, vec![client_kp.public_bytes().to_vec()], |_| ());
+        let err = client_handshake_psk(c, &client_kp, &wrong, None).expect_err("must fail");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(h.join().unwrap().is_err(), "server must not accept either");
     }
 
     #[test]
     fn unpinned_client_is_refused() {
-        let server_kp = KemKeypair::generate();
-        let server_pub = server_kp.public_bytes();
-        let client_kp = KemKeypair::generate();
+        let server_kp = HybridKeypair::generate();
+        let server_pub = server_kp.public_bytes().to_vec();
+        let client_kp = HybridKeypair::generate();
         let (c, h) = with_server(server_kp, vec![], |_| ());
         // From the client's side this looks exactly like a wrong pin.
-        let err = client_handshake(c, &client_kp, &server_pub).expect_err("must fail");
+        let err = client_handshake_psk(c, &client_kp, &server_pub, None).expect_err("must fail");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         let err = h.join().unwrap().expect_err("server must refuse");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
@@ -842,14 +944,14 @@ mod tests {
 
     #[test]
     fn impostor_claiming_a_pinned_fingerprint_gets_no_session() {
-        let server_kp = KemKeypair::generate();
-        let server_pub = server_kp.public_bytes();
-        let real_client = KemKeypair::generate();
-        let impostor = KemKeypair::generate();
-        let (c, h) = with_server(server_kp, vec![real_client.public_bytes()], |_| ());
+        let server_kp = HybridKeypair::generate();
+        let server_pub = server_kp.public_bytes().to_vec();
+        let real_client = HybridKeypair::generate();
+        let impostor = HybridKeypair::generate();
+        let (c, h) = with_server(server_kp, vec![real_client.public_bytes().to_vec()], |_| ());
         // Knows the real client's public key (so its fingerprint) but not its
         // private key: cannot recover ss2, so key confirmation fails.
-        let r = client_handshake_as(c, &impostor, real_client.fingerprint(), &server_pub);
+        let r = client_handshake_as(c, &impostor, real_client.fingerprint(), &server_pub, None);
         assert_eq!(r.expect_err("must fail").kind(), io::ErrorKind::PermissionDenied);
         assert!(h.join().unwrap().is_err(), "server must not hand an impostor a session");
     }
@@ -859,11 +961,11 @@ mod tests {
     /// and hang serve forever. It must now fail within the read timeout.
     #[test]
     fn silent_client_cannot_complete_the_server_handshake() {
-        let server_kp = KemKeypair::generate();
-        let client_kp = KemKeypair::generate();
-        let (mut c, h) = with_server(server_kp, vec![client_kp.public_bytes()], |_| ());
-        let ek_e = KemKeypair::generate().public_bytes();
-        let hello = [HS_MAGIC.as_slice(), &client_kp.fingerprint(), &[0xABu8; ML_KEM_768_CT_LEN], &ek_e].concat();
+        let server_kp = HybridKeypair::generate();
+        let client_kp = HybridKeypair::generate();
+        let (mut c, h) = with_server(server_kp, vec![client_kp.public_bytes().to_vec()], |_| ());
+        let e_c = HybridKeypair::generate().public_bytes().to_vec();
+        let hello = [HS_MAGIC.as_slice(), &client_kp.fingerprint(), &e_c, &[0xABu8; CT_LEN]].concat();
         write_raw_frame(&mut c, &hello).unwrap();
         let start = Instant::now();
         let r = h.join().unwrap();
@@ -902,12 +1004,12 @@ mod tests {
     /// recorded data record still won't open.
     #[test]
     fn recorded_session_stays_sealed_after_both_identity_keys_leak() {
-        let server_kp = KemKeypair::generate();
-        let client_kp = KemKeypair::generate();
-        let server_pub = server_kp.public_bytes();
-        let server_seed = server_kp.seed_bytes();
+        let server_kp = HybridKeypair::generate();
+        let client_kp = HybridKeypair::generate();
+        let server_pub = server_kp.public_bytes().to_vec();
+        let server_seed = server_kp.seed_bytes().to_vec();
 
-        let (c, h) = with_server(server_kp, vec![client_kp.public_bytes()], |mut s| {
+        let (c, h) = with_server(server_kp, vec![client_kp.public_bytes().to_vec()], |mut s| {
             let mut got = [0u8; 6];
             s.read_exact(&mut got).unwrap();
             got
@@ -915,7 +1017,7 @@ mod tests {
         let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let recvd = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let rec = Recorder { inner: c, sent: sent.clone(), recvd: recvd.clone() };
-        let mut client = client_handshake(rec, &client_kp, &server_pub).expect("handshake");
+        let mut client = client_handshake_psk(rec, &client_kp, &server_pub, None).expect("handshake");
         client.write_all(b"secret").unwrap();
         assert_eq!(&h.join().unwrap().unwrap(), b"secret");
 
@@ -934,21 +1036,33 @@ mod tests {
         // up: hello, client proof, data record; down: reply, server confirm
         assert_eq!(up.len(), 3);
         let hello = &up[0];
-        let (ct1, ek_e) = (&hello[40..40 + ML_KEM_768_CT_LEN], &hello[40 + ML_KEM_768_CT_LEN..]);
-        let (ct2, ct3) = down[0].split_at(ML_KEM_768_CT_LEN);
-        let tr = transcript(&client_kp.fingerprint(), &fingerprint(&server_pub), ct1, ek_e, ct2, ct3);
+        let (e_c, ct1) = (&hello[40..40 + PUBLIC_LEN], &hello[40 + PUBLIC_LEN..]);
+        let reply = &down[0];
+        let e_s: [u8; 32] = reply[..32].try_into().unwrap();
+        let (ct2, ct3) = reply[32..].split_at(CT_LEN);
+        let fp_s = fingerprint(&server_pub);
+        let fp_c = client_kp.fingerprint();
+        let tr = transcript(&fp_c, &fp_s, e_c, ct1, reply);
 
-        // Attacker with both long-term keys.
-        let stolen_server = KemKeypair::from_seed_bytes(&server_seed).unwrap();
-        let ss1 = stolen_server.decapsulate(ct1).unwrap();
-        let ss2 = client_kp.decapsulate(ct2).unwrap();
-        // Best available guesses for ss3: decapsulate ct3 with either static key.
-        for guess in [stolen_server.decapsulate(ct3).unwrap(), client_kp.decapsulate(ct3).unwrap()] {
-            let mut ch = SecureChannel::from_handshake(Role::Server, &[&ss1[..], &ss2[..], &guess[..]], &tr).unwrap();
-            assert!(ch.open(&up[1]).is_err(), "client proof must not open without dk_e");
+        // Attacker with both long-term keys recovers ss1, ss2, x1 and x2.
+        let stolen_server = HybridKeypair::from_seed_bytes(&server_seed).unwrap();
+        let e_c_x = x25519_public_of(e_c).unwrap();
+        let ss1 = stolen_server.mlkem_decapsulate(ct1).unwrap();
+        let ss2 = client_kp.mlkem_decapsulate(ct2).unwrap();
+        let x1 = stolen_server.x25519_with(&e_c_x).unwrap();
+        let x2 = client_kp.x25519_with(&e_s).unwrap();
+        // Best guesses for the one-time legs: decapsulate ct3 and DH e_s with
+        // either static key.
+        let ss3_guesses = [stolen_server.mlkem_decapsulate(ct3).unwrap(), client_kp.mlkem_decapsulate(ct3).unwrap()];
+        let x3_guesses = [stolen_server.x25519_with(&e_s).unwrap(), client_kp.x25519_with(&e_c_x).unwrap()];
+        for g3 in &ss3_guesses {
+            for gx in &x3_guesses {
+                let mut ch = SecureChannel::from_hybrid(Role::Server, HS_LABEL, &tr, &[&ss1, &ss2, g3, &x1, &x2, gx], None).unwrap();
+                assert!(ch.open(&up[1]).is_err(), "client proof must not open without the one-time keys");
+            }
         }
-        // Without ss3 at all (the pre-FS protocol) also fails.
-        let mut ch = SecureChannel::from_handshake(Role::Server, &[&ss1[..], &ss2[..]], &tr).unwrap();
+        // Without the one-time legs at all also fails.
+        let mut ch = SecureChannel::from_hybrid(Role::Server, HS_LABEL, &tr, &[&ss1, &ss2, &x1, &x2], None).unwrap();
         assert!(ch.open(&up[1]).is_err());
     }
 
@@ -957,10 +1071,10 @@ mod tests {
     /// server's confirmation and the server never accepts the session.
     #[test]
     fn swapped_ephemeral_key_is_detected() {
-        let server_kp = KemKeypair::generate();
-        let client_kp = KemKeypair::generate();
-        let server_pub = server_kp.public_bytes();
-        let (srv, h) = with_server(server_kp, vec![client_kp.public_bytes()], |_| ());
+        let server_kp = HybridKeypair::generate();
+        let client_kp = HybridKeypair::generate();
+        let server_pub = server_kp.public_bytes().to_vec();
+        let (srv, h) = with_server(server_kp, vec![client_kp.public_bytes().to_vec()], |_| ());
 
         // MITM proxy: forwards both ways, replacing ek_e in the hello.
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -969,8 +1083,8 @@ mod tests {
             let (mut from_client, _) = l.accept().unwrap();
             let mut to_server = srv;
             let mut hello = read_raw_frame(&mut from_client, 8192).unwrap();
-            let attacker_ek = KemKeypair::generate().public_bytes();
-            hello[40 + ML_KEM_768_CT_LEN..].copy_from_slice(&attacker_ek);
+            let attacker_ek = HybridKeypair::generate().public_bytes().to_vec();
+            hello[40..40 + PUBLIC_LEN].copy_from_slice(&attacker_ek);
             write_raw_frame(&mut to_server, &hello).unwrap();
             let mut s2 = to_server.try_clone().unwrap();
             let mut c2 = from_client.try_clone().unwrap();
@@ -985,10 +1099,60 @@ mod tests {
 
         let c = TcpStream::connect(proxy_addr).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let err = client_handshake(c, &client_kp, &server_pub).expect_err("must fail");
+        let err = client_handshake_psk(c, &client_kp, &server_pub, None).expect_err("must fail");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(h.join().unwrap().is_err(), "server must not accept a spliced handshake");
         let _ = p.join();
+    }
+
+    /// The link pre-shared key must be the same on both ends; a missing or
+    /// different key fails key confirmation, and the right one works.
+    #[test]
+    fn link_psk_must_match_on_both_ends() {
+        let (k, other) = ([0x42u8; 32], [0x43u8; 32]);
+        for (srv, cli, ok) in [(Some(k), Some(k), true), (Some(k), None, false), (None, Some(k), false), (Some(k), Some(other), false)] {
+            let server_kp = HybridKeypair::generate();
+            let client_kp = HybridKeypair::generate();
+            let server_pub = server_kp.public_bytes().to_vec();
+            let (c, h) = with_server_psk(server_kp, vec![client_kp.public_bytes().to_vec()], srv, |_| ());
+            let r = client_handshake_psk(c, &client_kp, &server_pub, cli.as_ref());
+            assert_eq!(r.is_ok(), ok, "server {srv:?} client {cli:?}");
+            assert_eq!(h.join().unwrap().is_ok(), ok);
+            if !ok {
+                assert_eq!(r.err().unwrap().kind(), io::ErrorKind::PermissionDenied);
+            }
+        }
+    }
+
+    /// v3 (ML-KEM-768 only) peers are refused with a message naming v3, in
+    /// both directions, and a v3 pin is refused outright.
+    #[test]
+    fn v3_peers_and_pins_are_refused_by_name() {
+        // A v3 client hello reaching a v4 server.
+        let server_kp = HybridKeypair::generate();
+        let (mut c, h) = with_server(server_kp, vec![], |_| ());
+        let v3_hello = [HS_MAGIC_V3.as_slice(), &[0u8; 32], &[0u8; 1088], &[0u8; V3_PUBLIC_LEN]].concat();
+        write_raw_frame(&mut c, &v3_hello).unwrap();
+        let err = h.join().unwrap().err().unwrap();
+        assert!(err.to_string().contains("v3") && err.to_string().contains("ML-KEM-768"), "{err}");
+        drop(c);
+        // A v3 server reply reaching a v4 client.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let fake = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let _ = read_raw_frame(&mut s, 8192).unwrap();
+            write_raw_frame(&mut s, &[0u8; V3_REPLY_LEN]).unwrap();
+        });
+        let c = TcpStream::connect(addr).unwrap();
+        let real_pub = HybridKeypair::generate().public_bytes().to_vec();
+        let err = client_handshake_psk(c, &HybridKeypair::generate(), &real_pub, None).err().unwrap();
+        assert!(err.to_string().contains("v3"), "{err}");
+        fake.join().unwrap();
+        // A pinned v3 key.
+        let old = KemKeypair::generate().public_bytes();
+        let err = client_handshake_psk(io::Cursor::new(Vec::new()), &HybridKeypair::generate(), &old, None).err().unwrap();
+        assert!(err.to_string().contains("ML-KEM-768"), "{err}");
     }
 
     /// Review finding 2, at the stream level: a replayed record and a record
@@ -1021,22 +1185,25 @@ mod tests {
 
         assert!(pinned_server_key(&dir, "xing-laptop").unwrap().is_none());
         assert!(pin_key(&dir, PinRole::Server, "junk", b"not a key", false).is_err());
-        let peer = KemKeypair::generate();
-        let fp = pin_key(&dir, PinRole::Server, "xing-laptop", &peer.public_bytes(), false).unwrap();
+        let old = KemKeypair::generate();
+        let err = pin_key(&dir, PinRole::Server, "old", &old.public_bytes(), false).unwrap_err();
+        assert!(err.to_string().contains("ML-KEM-768"), "{err}");
+        let peer = HybridKeypair::generate();
+        let fp = pin_key(&dir, PinRole::Server, "xing-laptop", peer.public_bytes(), false).unwrap();
         assert_eq!(fp, peer.fingerprint());
         assert_eq!(pinned_server_key(&dir, "xing-laptop").unwrap().unwrap(), peer.public_bytes());
         // Review finding 3: a server pin is NOT an accepted client.
         assert!(load_pinned_clients(&dir).unwrap().is_empty());
-        pin_key(&dir, PinRole::Client, "xing-laptop", &peer.public_bytes(), false).unwrap();
+        pin_key(&dir, PinRole::Client, "xing-laptop", peer.public_bytes(), false).unwrap();
         assert_eq!(load_pinned_clients(&dir).unwrap(), vec![peer.public_bytes()]);
 
         // Re-pinning: same key is a no-op, a different key needs `replace`.
-        pin_key(&dir, PinRole::Server, "xing-laptop", &peer.public_bytes(), false).unwrap();
-        let other = KemKeypair::generate();
-        let err = pin_key(&dir, PinRole::Server, "xing-laptop", &other.public_bytes(), false).unwrap_err();
+        pin_key(&dir, PinRole::Server, "xing-laptop", peer.public_bytes(), false).unwrap();
+        let other = HybridKeypair::generate();
+        let err = pin_key(&dir, PinRole::Server, "xing-laptop", other.public_bytes(), false).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(pinned_server_key(&dir, "xing-laptop").unwrap().unwrap(), peer.public_bytes());
-        pin_key(&dir, PinRole::Server, "xing-laptop", &other.public_bytes(), true).unwrap();
+        pin_key(&dir, PinRole::Server, "xing-laptop", other.public_bytes(), true).unwrap();
         assert_eq!(pinned_server_key(&dir, "xing-laptop").unwrap().unwrap(), other.public_bytes());
 
         assert!(!legacy_pins_present(&dir));
@@ -1047,7 +1214,7 @@ mod tests {
         if keystore::AVAILABLE {
             assert!(!dir.join("qfltl").join("identity.seed").exists(), "no plaintext seed on Windows");
             let w = fs::read(dir.join("qfltl").join("identity.seed.dpapi")).unwrap();
-            assert_ne!(w, kp1.seed_bytes(), "seed must be wrapped, not stored raw");
+            assert_ne!(w.len(), 64, "seed must be wrapped, not stored raw");
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1060,7 +1227,7 @@ mod tests {
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let d = dir.clone();
-                std::thread::spawn(move || load_or_generate_identity(&d).unwrap().public_bytes())
+                std::thread::spawn(move || load_or_generate_identity(&d).unwrap().public_bytes().to_vec())
             })
             .collect();
         let keys: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
@@ -1083,12 +1250,13 @@ mod tests {
         fs::create_dir_all(dir.join("qfltl")).unwrap();
         fs::write(dir.join("qfltl").join("identity.seed"), old.seed_bytes()).unwrap();
         let kp = load_or_generate_identity(&dir).unwrap();
-        assert_eq!(kp.public_bytes(), old.public_bytes(), "same identity after migration");
+        let want = blast_hybrid::identity_from_seed(&old);
+        assert_eq!(kp.public_bytes(), want.public_bytes(), "same identity after migration");
         if keystore::AVAILABLE {
             assert!(!dir.join("qfltl").join("identity.seed").exists());
             assert!(dir.join("qfltl").join("identity.seed.dpapi").exists());
             let again = load_or_generate_identity(&dir).unwrap();
-            assert_eq!(again.public_bytes(), old.public_bytes());
+            assert_eq!(again.public_bytes(), want.public_bytes());
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1115,7 +1283,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap().to_string();
             let b2 = b.clone();
-            let id = KemKeypair::from_seed_bytes(&b_id.seed_bytes()).unwrap();
+            let id = HybridKeypair::from_seed_bytes(&b_id.seed_bytes()).unwrap();
             let h = std::thread::spawn(move || {
                 let mut res = None;
                 serve_qfltl(&b2, listener, ScopePolicy::new().allow("brain.correction"), &[], Some(1), &id, |_, r| {
@@ -1138,24 +1306,24 @@ mod tests {
 
         // 2. A pins B as a server, but B hasn't pinned A as a client.
         let (addr, h) = serve_pass();
-        pin_key(a.root(), PinRole::Server, &addr, &b_id.public_bytes(), false).unwrap();
+        pin_key(a.root(), PinRole::Server, &addr, b_id.public_bytes(), false).unwrap();
         let r = push_once_qfltl(&a, &addr).unwrap();
         assert!(r.interrupted && r.delivered == 0);
         assert_eq!(h.join().unwrap(), Some(false));
         assert_eq!(inbound(), 0);
 
         // 2b. B pinning A under the WRONG role (server) still refuses it.
-        pin_key(b.root(), PinRole::Server, "xing-pc", &a_id.public_bytes(), false).unwrap();
+        pin_key(b.root(), PinRole::Server, "xing-pc", a_id.public_bytes(), false).unwrap();
         let (addr, h) = serve_pass();
-        pin_key(a.root(), PinRole::Server, &addr, &b_id.public_bytes(), false).unwrap();
+        pin_key(a.root(), PinRole::Server, &addr, b_id.public_bytes(), false).unwrap();
         assert!(push_once_qfltl(&a, &addr).unwrap().interrupted);
         assert_eq!(h.join().unwrap(), Some(false));
         assert_eq!(inbound(), 0);
 
         // 3. Both pinned under the right roles: delivered end to end.
-        pin_key(b.root(), PinRole::Client, "xing-pc", &a_id.public_bytes(), false).unwrap();
+        pin_key(b.root(), PinRole::Client, "xing-pc", a_id.public_bytes(), false).unwrap();
         let (addr, h) = serve_pass();
-        pin_key(a.root(), PinRole::Server, &addr, &b_id.public_bytes(), false).unwrap();
+        pin_key(a.root(), PinRole::Server, &addr, b_id.public_bytes(), false).unwrap();
         let r = push_once_qfltl(&a, &addr).unwrap();
         assert_eq!(h.join().unwrap(), Some(true));
         assert_eq!(r.delivered, 1, "the envelope must round-trip through the encrypted path");
@@ -1165,7 +1333,7 @@ mod tests {
     }
 
     /// Windows gives the main thread only 1 MiB of stack (the PE default),
-    /// and serve/push used to run the whole QFLTL path there. ML-KEM-768
+    /// and serve/push used to run the whole QFLTL path there. ML-KEM-1024
     /// keys are large inline values, so a real push+serve round trip must
     /// fit in 1 MiB on BOTH sides, the way the deployed binary runs them.
     #[test]
@@ -1179,8 +1347,8 @@ mod tests {
             .unwrap()
             .send(scoped("s1", &["brain.correction"], na, 1, b"one"))
             .unwrap();
-        let a_pub = load_or_generate_identity(a.root()).unwrap().public_bytes();
-        let b_pub = load_or_generate_identity(b.root()).unwrap().public_bytes();
+        let a_pub = load_or_generate_identity(a.root()).unwrap().public_bytes().to_vec();
+        let b_pub = load_or_generate_identity(b.root()).unwrap().public_bytes().to_vec();
         pin_key(b.root(), PinRole::Client, "xing-pc", &a_pub, false).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
