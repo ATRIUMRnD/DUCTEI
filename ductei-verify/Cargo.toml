@@ -14,3 +14,7 @@ sha2 = "0.10"
 [[bin]]
 name = "ductei-verify"
 path = "src/bin/ductei-verify.rs"
+
+[[bin]]
+name = "judge-bench"
+path = "src/bin/judge-bench.rs"

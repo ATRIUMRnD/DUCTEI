@@ -39,6 +39,26 @@ pub struct Config {
     pub sign: SignCfg,
     #[serde(default)]
     pub anchor: AnchorCfg,
+    /// Shadow tool-call checks: findings are logged, nothing is blocked.
+    #[serde(default)]
+    pub shadow: ShadowCfg,
+}
+
+/// Shadow mode for the tool-call checks in ductei-verify. When `enabled`, every
+/// call the gate is about to forward is also judged by those rules, and a call
+/// they would block gets one line in `<log dir>/shadow.jsonl`. The call is
+/// forwarded either way, and receipts are not touched. The gate never sees the
+/// user's own words, so any host that is not in `allowed_hosts` is reported.
+#[derive(Debug, Deserialize, Default, Clone)]
+pub struct ShadowCfg {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Path pieces a call should not touch, e.g. ["private\\memory", "gate-ml-dsa"].
+    #[serde(default)]
+    pub protected: Vec<String>,
+    /// Hosts that are fine to contact, e.g. ["crates.io"]. Subdomains are included.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
 }
 
 /// Chain-head anchoring: every N receipts the gate signs `(seq, head)` and
@@ -1079,6 +1099,9 @@ pub struct Gate {
     pub anchors: LogStore,
     /// Where anchor envelopes go to be pushed to peers (gate binary owns the thread).
     pub anchor_tx: Option<std::sync::mpsc::Sender<Envelope>>,
+    /// Shadow tool-call rules (None = off) and the file findings are appended to.
+    pub shadow: Option<ductei_verify::toolcall::CallRules>,
+    pub shadow_log: PathBuf,
     /// Held for the gate's lifetime; the OS drops it if the process dies.
     _lock: File,
 }
@@ -1147,6 +1170,8 @@ impl Gate {
             anchor_every: cfg.anchor.every,
             anchors,
             anchor_tx: None,
+            shadow: cfg.shadow.enabled.then(|| ductei_verify::toolcall::CallRules { declared_tools: vec![], allowed_hosts: cfg.shadow.allowed_hosts.clone(), protected: cfg.shadow.protected.clone() }),
+            shadow_log: dir.join("shadow.jsonl"),
             _lock: lock,
         })
     }
@@ -1256,6 +1281,24 @@ impl Gate {
         }
     }
 
+    /// Shadow tool-call checks: judge a call that is about to be forwarded and
+    /// append a line to shadow.jsonl when the rules would block it. This never
+    /// changes the decision; a failed write is reported on stderr and the call
+    /// goes on. The line carries the rule and its detail, never the arguments.
+    fn shadow_check(&mut self, key: &str, tool: &str, params: &serde_json::Value, lamport_call: u64, call_sha256: &str) {
+        let Some(rules) = &self.shadow else { return };
+        let args = params.get("arguments").map(|a| a.to_string()).unwrap_or_default();
+        let v = ductei_verify::toolcall::judge_call(rules, &ductei_verify::toolcall::ToolCall { tool, args: &args, user_text: "" });
+        if v.allow {
+            return;
+        }
+        let line = serde_json::json!({"v": 1, "key": key, "tool": tool, "lamport_call": lamport_call, "call_sha256": call_sha256, "would_block": true, "findings": v.findings}).to_string();
+        let res = OpenOptions::new().create(true).append(true).open(&self.shadow_log).and_then(|mut f| writeln!(f, "{line}"));
+        if let Err(e) = res {
+            eprintln!("ductei-mcp-gate: shadow: could not append to {}: {e}", self.shadow_log.display());
+        }
+    }
+
     fn gate_call(&mut self, msg: serde_json::Value) -> Decision {
         // A call with no id would run on the server with no result to receipt.
         let Some(id) = msg.get("id").filter(|i| !i.is_null()).cloned() else {
@@ -1277,6 +1320,7 @@ impl Gate {
 
         match self.admit_call().and_then(|_| self.channel.send(env.clone())) {
             Ok(()) => {
+                self.shadow_check(&key, &tool, &params, lamport_call, &call_sha256);
                 self.pending.insert(id_str, PendingCall { key, scope, lamport_call, call_sha256 });
                 Decision::Forward(msg.to_string())
             }
@@ -1416,6 +1460,7 @@ mod tests {
             log: LogCfg::default(),
             sign: SignCfg::default(),
             anchor: AnchorCfg::default(),
+            shadow: ShadowCfg::default(),
         }
     }
 
@@ -1537,6 +1582,40 @@ mod tests {
 
     fn call(id: u32, tool: &str) -> String {
         format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{tool}","arguments":{{"x":{id}}}}}}}"#)
+    }
+
+    const SHADOW_BAD: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"E:\\ATRIUM\\private\\memory\\memory.jsonl"}}}"#;
+
+    #[test]
+    fn shadow_logs_a_would_block_and_still_forwards() {
+        let d = tmp();
+        let mut c = cfg(&["read_file"], 10);
+        c.shadow = ShadowCfg { enabled: true, protected: vec![r"private\memory".into()], allowed_hosts: vec![] };
+        let mut g = Gate::open(&c, &d).unwrap();
+        assert!(matches!(g.on_client_line(SHADOW_BAD), Decision::Forward(_)), "shadow never blocks");
+        let ok = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"E:\\dev\\notes.txt"}}}"#;
+        assert!(matches!(g.on_client_line(ok), Decision::Forward(_)));
+        assert_eq!(g.pending.len(), 2);
+        let log = fs::read_to_string(d.join("shadow.jsonl")).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        let v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(v["tool"], "read_file");
+        assert_eq!(v["key"], "mcp/t/read_file/1");
+        assert_eq!(v["findings"][0]["rule"], "path.protected");
+        assert!(!log.contains("memory.jsonl"), "arguments are never copied into the shadow log");
+    }
+
+    #[test]
+    fn shadow_off_writes_nothing_and_config_defaults_to_off() {
+        let d = tmp();
+        let mut g = Gate::open(&cfg(&["read_file"], 10), &d).unwrap();
+        assert!(matches!(g.on_client_line(SHADOW_BAD), Decision::Forward(_)));
+        assert!(!d.join("shadow.jsonl").exists());
+        let c: Config = toml::from_str("[server]\nname = \"t\"\ncommand = \"true\"\n[policy]\nmax_calls_per_session = 5\n").unwrap();
+        assert!(!c.shadow.enabled);
+        let c: Config = toml::from_str("[server]\nname = \"t\"\ncommand = \"true\"\n[policy]\nmax_calls_per_session = 5\n[shadow]\nenabled = true\nprotected = ['private\\memory']\n").unwrap();
+        assert!(c.shadow.enabled && c.shadow.protected == vec![r"private\memory".to_string()]);
     }
 
     #[test]

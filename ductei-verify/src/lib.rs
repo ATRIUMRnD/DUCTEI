@@ -15,6 +15,7 @@ pub mod checks;
 pub mod ledger;
 pub mod policy;
 pub mod runner;
+pub mod toolcall;
 
 pub use checks::{adapter_gate, parse_test_counts, static_checks};
 pub use ledger::{sha256_hex, Ledger, Receipt};
