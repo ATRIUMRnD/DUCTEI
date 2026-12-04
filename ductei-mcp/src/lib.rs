@@ -1132,6 +1132,26 @@ fn lock_dir(dir: &Path) -> Result<File, String> {
     }
 }
 
+/// Highest lamport `node` wrote in one log, or None if it wrote nothing there.
+/// Memory is one line, whatever the size of the log. Same line rules as
+/// `LogStore::replay`: only whole lines count, a line that does not parse is skipped.
+fn max_lamport_in(path: &Path, node: &[u8; 16]) -> std::io::Result<Option<u64>> {
+    #[derive(Deserialize)]
+    struct Stamp { node_id: [u8; 16], lamport: u64 }
+    let mut r = BufReader::with_capacity(1 << 20, File::open(path)?);
+    let mut buf = Vec::new();
+    let mut max: Option<u64> = None;
+    loop {
+        buf.clear();
+        let got = r.read_until(b'\n', &mut buf)?;
+        if got == 0 || buf.last() != Some(&b'\n') { break; }
+        if let Ok(s) = serde_json::from_slice::<Stamp>(&buf) {
+            if &s.node_id == node { max = Some(max.map_or(s.lamport, |m| m.max(s.lamport))); }
+        }
+    }
+    Ok(max)
+}
+
 impl Gate {
     pub fn open(cfg: &Config, dir: &Path) -> Result<Self, String> {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -1145,10 +1165,13 @@ impl Gate {
         let sessions = LogStore::open(dir.join("sessions.jsonl")).map_err(|e| e.to_string())?;
         let anchors = LogStore::open(dir.join("anchors.jsonl")).map_err(|e| e.to_string())?;
         // Resume the lamport clock past everything this node ever wrote, in every log.
+        // Read line by line: these logs reach several GB, and loading them whole
+        // (as replay(0) does) cost that much memory on every start.
         let mut max: Option<u64> = None;
-        for envs in [channel.replay(0), denied.replay(0), sessions.replay(0), anchors.replay(0)] {
-            for e in envs.map_err(|e| e.to_string())?.0.iter().filter(|e| e.node_id == node) {
-                max = Some(max.map_or(e.lamport, |m| m.max(e.lamport)));
+        for name in ["channel.jsonl", "denied.jsonl", "sessions.jsonl", "anchors.jsonl"] {
+            let p = dir.join(name);
+            if let Some(l) = max_lamport_in(&p, &node).map_err(|e| format!("{}: {e}", p.display()))? {
+                max = Some(max.map_or(l, |m| m.max(l)));
             }
         }
         Ok(Self {
@@ -1767,6 +1790,20 @@ mod tests {
             g.lamport
         };
         assert!(Gate::open(&c, &d).unwrap().lamport >= l1);
+    }
+
+    #[test]
+    fn max_lamport_reads_whole_lines_of_one_node_only() {
+        let d = tmp();
+        let p = d.join("log.jsonl");
+        let (me, other) = ([7u8; 16], [9u8; 16]);
+        let line = |n: [u8; 16], l: u64| serde_json::to_string(&scoped("k", &["s"], n, l, b"x")).unwrap();
+        // mine at 5 and 3, another node at 99, a junk line, and a torn last line of mine at 500
+        let text = format!("{}\n{}\n{}\nnot json\n{}", line(me, 5), line(other, 99), line(me, 3), line(me, 500));
+        fs::write(&p, text).unwrap();
+        assert_eq!(max_lamport_in(&p, &me).unwrap(), Some(5));
+        assert_eq!(max_lamport_in(&p, &[1u8; 16]).unwrap(), None);
+        assert!(max_lamport_in(&d.join("missing.jsonl"), &me).is_err());
     }
 
     #[test]
