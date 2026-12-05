@@ -6,6 +6,8 @@ license = "Apache-2.0"
 description = "atrium: the one front door that boots, watches, chains and verifies every ATRIUM room"
 
 [features]
+# On by default since Dec 5, 2026: a plain build signs its receipts and speaks the QFLTL hybrid transport. Use --no-default-features for a build with no PQ crates.
+default = ["sign", "qfltl"]
 # ML-DSA signing of the heartbeat chain, same key store the gate and QHR use.
 sign = ["ductei-mcp/sign"]
 # Push chain-head anchors over the QFLTL transport (never plaintext when anchor.encrypt).

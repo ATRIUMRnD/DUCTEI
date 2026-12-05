@@ -7,6 +7,8 @@ publish = false
 description = "ATRIUM OS: the one job door. QHR pre-flight, LIMEN route, signed receipt, Qallow persist, one receipt that verifies"
 
 [features]
+# On by default since Dec 5, 2026: a plain build signs its receipts and speaks the QFLTL hybrid transport. Use --no-default-features for a build with no PQ crates.
+default = ["sign", "qfltl"]
 # ML-DSA signing of the QHR receipt chain (same key handling as the gate and QHR).
 sign = ["ductei-qhr/sign"]
 # Push chain-head anchors over the QFLTL transport (never plaintext when anchor.encrypt).
