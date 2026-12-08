@@ -110,9 +110,27 @@ fn reachable(host: &str) -> bool {
         .map(|a| TcpStream::connect_timeout(&a, Duration::from_millis(1500)).is_ok()).unwrap_or(false)
 }
 
+/// The ssh client for fleet commands. Windows' built-in OpenSSH (9.5) has no
+/// post-quantum key exchange, so every fleet link through it is classical.
+/// Git for Windows ships OpenSSH 10.x, which offers the hybrid
+/// mlkem768x25519-sha256 first and falls back on its own for an older server.
+/// ATRIUM_SSH overrides both.
+fn ssh_program() -> String {
+    if let Ok(p) = std::env::var("ATRIUM_SSH") {
+        if !p.trim().is_empty() { return p; }
+    }
+    #[cfg(windows)]
+    {
+        let git_ssh = r"C:\Program Files\Git\usr\bin\ssh.exe";
+        if std::path::Path::new(git_ssh).is_file() { return git_ssh.to_string(); }
+    }
+    "ssh".to_string()
+}
+
 fn remote(m: &Machine, verb: &str) -> (i32, String) {
     let (Some(ssh), Some(key)) = (&m.ssh, &m.key) else { return (-1, "no fleet ssh configured".into()) };
-    let cmd: Vec<String> = ["ssh", "-i", &key.to_string_lossy(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "StrictHostKeyChecking=yes", ssh, verb]
+    let prog = ssh_program();
+    let cmd: Vec<String> = [prog.as_str(), "-i", &key.to_string_lossy(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "StrictHostKeyChecking=yes", ssh, verb]
         .iter().map(|s| s.to_string()).collect();
     run(&cmd, Duration::from_secs(10))
 }
