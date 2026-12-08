@@ -11,8 +11,11 @@
 //! - Tool results and outside events come back later as messages and start a
 //!   new slice. Events are injected as synthetic tool results named
 //!   `receive_event__injected`, so the model never mistakes them for the user.
+//! - A repeat-call guard (guard.rs) refuses the call after MAX_SAME_CALL identical
+//!   ones in a row: recorded, never dispatched, and the slice returns an error.
 
 pub mod fix;
+pub mod guard;
 pub mod ollama;
 pub mod preset;
 pub mod sweep;
@@ -158,7 +161,8 @@ fn tool_for(history: &[Entry], call_id: &str) -> Option<String> {
 
 /// Run one slice for `thread` with the messages that just arrived.
 /// One model call per slice: a tool call ends the slice, so a confused model
-/// cannot spin without a fresh message arriving.
+/// cannot spin without a fresh message arriving. A model that keeps asking for
+/// the same call is stopped by the repeat-call guard (see guard.rs).
 pub fn run_slice(
     store: &Store,
     thread: &str,
@@ -206,6 +210,16 @@ pub fn run_slice(
             if tool == INJECTED_TOOL {
                 return Err("model may not call the injected-event tool".into());
             }
+            // Repeat-call guard: the call after MAX_SAME_CALL identical ones in a row is recorded
+            // and refused, never dispatched. The caller gets an error, which ends the run with the
+            // deterministic report (examples/ops.rs). The record is an Assistant line, not a
+            // ToolResult: reports map results back to preset names, and a notice must never stand
+            // in for a real result.
+            if let Some(why) = guard::repeated_call(&history, &tool, &args) {
+                new_entries.push(Entry::Assistant { text: format!("[loop guard] {why}; the call was not run") });
+                store.append(thread, &new_entries, &new_ids)?;
+                return Err(format!("loop guard: {why}"));
+            }
             let call_id = format!("call_{}_{}", thread, history.len());
             new_entries.push(Entry::ToolCall { call_id: call_id.clone(), tool: tool.clone(), args: args.clone() });
             // Persistence before dispatch: the call is on disk before anyone acts on it.
@@ -236,6 +250,14 @@ mod tests {
                 Some(Entry::ToolResult { output, .. }) => ModelOut::Text(format!("saw: {output}")),
                 _ => ModelOut::Text("?".into()),
             })
+        }
+    }
+
+    /// Asks for the same preset every time, whatever it is told: a stuck model.
+    struct Stuck;
+    impl Model for Stuck {
+        fn complete(&mut self, _h: &[Entry]) -> Result<ModelOut, String> {
+            Ok(ModelOut::ToolCall { tool: "run_preset".into(), args: json!({"name": "git_status", "cwd": "D:\\ATRIUM"}) })
         }
     }
 
@@ -305,5 +327,28 @@ mod tests {
         let r = run_slice(&s, "t", &[Message { id: "x".into(), body: Body::ToolResult { call_id: "nope".into(), output: "".into() } }], &mut Scripted, &mut d);
         assert!(r.is_err());
         assert!(s.history("t").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_stuck_model_is_stopped_after_the_limit_and_the_refusal_is_recorded() {
+        let dir = tmp("loopguard");
+        let s = Store::open(&dir).unwrap();
+        let mut d = Rec { dir: dir.clone(), calls: vec![] };
+        let mut next = vec![Message { id: "u".into(), body: Body::User { text: "go".into() } }];
+        for i in 0..guard::MAX_SAME_CALL {
+            let o = run_slice(&s, "t", &next, &mut Stuck, &mut d).unwrap();
+            let SliceOutcome::Waiting { call_id } = o else { panic!("{o:?}") };
+            next = vec![Message { id: format!("r{i}"), body: Body::ToolResult { call_id, output: "## main".into() } }];
+        }
+        let e = run_slice(&s, "t", &next, &mut Stuck, &mut d).unwrap_err();
+        assert!(e.starts_with("loop guard:") && e.contains("run_preset:git_status"), "{e}");
+        assert_eq!(d.calls.len(), guard::MAX_SAME_CALL, "the refused call never reached the dispatcher");
+        let h = s.history("t").unwrap();
+        assert!(matches!(h.last(), Some(Entry::Assistant { text }) if text.contains("[loop guard]") && text.contains("not run")), "{h:?}");
+        // The notice is not a tool result, so reports built from results never see it.
+        assert!(!h.iter().any(|e| matches!(e, Entry::ToolResult { output, .. } if output.contains("loop guard"))));
+        assert_eq!(sweep::results_from_history(&h).len(), guard::MAX_SAME_CALL);
+        // The refused call's result message was still stored: redelivering it is a duplicate.
+        assert_eq!(run_slice(&s, "t", &next, &mut Stuck, &mut d).unwrap(), SliceOutcome::Duplicate);
     }
 }
