@@ -133,6 +133,11 @@ pub struct Room {
     /// fleet `restart <room>` starts that task (schtasks /Run), nothing else.
     #[serde(default)]
     pub task: Option<String>,
+    /// External rooms checked by `fresh_file` alone: while Windows has been up
+    /// for less than this, an old file only means the room has not had its
+    /// first run since the PC started, so the phone is not paged. 0 = no grace.
+    #[serde(default)]
+    pub boot_grace_secs: u64,
 }
 fn d_fresh() -> u64 { 120 }
 fn yes() -> bool { true }

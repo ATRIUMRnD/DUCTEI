@@ -244,7 +244,7 @@ impl Fleet {
     /// with the reason, plus the last supervisor stall the bot measured.
     fn health(&self) -> String {
         let st = Status::load(&self.cfg.state);
-        let mut out = health_reports(&self.cfg, st.as_ref().map_err(|e| e.as_str()), now_ms(), &crate::pid_alive).iter()
+        let mut out = boot_wait(&self.cfg, health_reports(&self.cfg, st.as_ref().map_err(|e| e.as_str()), now_ms(), &crate::pid_alive), uptime_secs()).iter()
             .map(|h| format!("{} {}{}", h.room, state_word(h.state), h.reason.as_ref().map(|r| format!(": {r}")).unwrap_or_default()))
             .collect::<Vec<_>>().join("\n");
         let stalls = fs::read_to_string(self.dir.join(STALL_LOG)).unwrap_or_default();
@@ -347,6 +347,37 @@ pub const PAGE_STALL_MS: u64 = 300_000;
 /// (managed rooms, backoff up to 30 s) and the healer (external rooms, 30 s
 /// then 60 s, 120 s) have each retried several times.
 pub const PAGE_ROOM_MS: u64 = 300_000;
+
+/// Start of the reason on a room that has not run yet since Windows started.
+pub const BOOT_WAIT: &str = "waiting for its first run since Windows started";
+
+/// Seconds since Windows started. Sleep counts as up, so waking the PC never
+/// brings the start-up grace back, and neither does a supervisor restart.
+#[cfg(windows)]
+fn uptime_secs() -> Option<u64> {
+    // SAFETY: takes no arguments and only reads a counter.
+    Some(unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() } / 1000)
+}
+#[cfg(not(windows))]
+fn uptime_secs() -> Option<u64> { None }
+
+/// Right after the PC starts, a room judged by the age of its file reads as
+/// down only because the PC was off. Inside its `boot_grace_secs` it stays
+/// DOWN (and the healer still starts its task), but the reason says it is
+/// waiting, which the Pager does not time. A missing file is never excused:
+/// that is not age, something removed it.
+pub fn boot_wait(cfg: &Config, mut reports: Vec<spec::Health>, uptime_s: Option<u64>) -> Vec<spec::Health> {
+    let Some(up) = uptime_s else { return reports };
+    if reports.iter().any(|h| h.room == SUPERVISOR_ROOM && h.state != spec::HEALTH_OK) { return reports; }
+    for h in reports.iter_mut().filter(|h| h.state == spec::HEALTH_DOWN) {
+        let Some(r) = cfg.room.iter().find(|r| r.name == h.room && r.kind == crate::Kind::External) else { continue };
+        let age_only = r.process.is_none() && r.tcp.is_none() && r.fresh_file.as_deref().is_some_and(|f| f.is_file());
+        if age_only && up < r.boot_grace_secs {
+            h.reason = Some(format!("{BOOT_WAIT} ({up} s ago, allowed {} s)", r.boot_grace_secs));
+        }
+    }
+    reports
+}
 
 fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }
 
@@ -498,6 +529,8 @@ impl Pager {
                 }
                 continue;
             }
+            // Inside the start-up grace: not timed, so the clock starts when the grace ends.
+            if !is_sup && h.reason.as_deref().is_some_and(|r| r.starts_with(BOOT_WAIT)) { continue; }
             let limit = match (is_sup, h.state) {
                 (true, spec::HEALTH_DOWN) => PAGE_SUPERVISOR_DOWN_MS,
                 (true, _) => PAGE_STALL_MS,
@@ -897,7 +930,7 @@ impl Fleet {
                         .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
                 }
             }
-            let reports = health_reports(&self.cfg, st.as_ref().map_err(|e| e.as_str()), now, &crate::pid_alive);
+            let reports = boot_wait(&self.cfg, health_reports(&self.cfg, st.as_ref().map_err(|e| e.as_str()), now, &crate::pid_alive), uptime_secs());
             let step = healer.step(&self.cfg, &reports, now);
             for (recovered, text) in &step.alerts {
                 self.record("heal: alert", *recovered, text);
@@ -1529,6 +1562,47 @@ mod tests {
         let back = p.step(&rep(ok, ok, ok, at + 600_000), at + 600_000);
         assert_eq!(back, vec!["RESOLVED sync is back after 900 s".to_string()]);
         assert!(p.step(&rep(ok, ok, ok, at + 601_000), at + 601_000).is_empty());
+    }
+
+    /// Dec 10, 2026: the PC had been off 53 min, so ward's file was old at
+    /// start-up and the phone rang although ward was only waiting for its turn.
+    #[test]
+    fn a_room_waiting_for_its_first_run_after_boot_does_not_page_until_the_grace_ends() {
+        let (ok, down) = (spec::HEALTH_OK, spec::HEALTH_DOWN);
+        let d = std::env::temp_dir().join(format!("atrium-boot-wait-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let file = d.join("timeline.jsonl");
+        fs::write(&file, "x").unwrap();
+        let cfg_for = |extra: &str| cfg_with(&format!("[[room]]\nname = \"ward\"\nfresh_file = '{}'\nboot_grace_secs = 900\n{extra}", file.display()));
+        let cfg = cfg_for("");
+        let waits = |cfg: &Config, rep: Vec<spec::Health>, up: Option<u64>| boot_wait(cfg, rep, up)[2].reason.as_deref().is_some_and(|r| r.starts_with(BOOT_WAIT));
+
+        // Stays DOWN, so the healer still acts on it; only the reason changes.
+        let r = boot_wait(&cfg, rep(ok, down, ok, 0), Some(68));
+        assert_eq!(r[2].state, down);
+        assert!(waits(&cfg, rep(ok, down, ok, 0), Some(899)));
+        assert!(!waits(&cfg, rep(ok, down, ok, 0), Some(900)), "the grace ends");
+        assert!(!waits(&cfg, rep(ok, ok, ok, 0), Some(68)), "a healthy room is left alone");
+        assert!(!waits(&cfg, rep(ok, down, ok, 0), None), "unknown uptime gives no grace");
+        assert!(!waits(&cfg_with("[[room]]\nname = \"ward\"\nfresh_file = 'x'"), rep(ok, down, ok, 0), Some(1)), "off unless asked for");
+        assert!(!waits(&cfg_for("process = \"ward.exe\""), rep(ok, down, ok, 0), Some(68)), "a missing process is not old age");
+
+        // Tonight, replayed: up 68 s, ward back 421 s later. Silent both ways.
+        let mut p = Pager::default();
+        for s in 0..421u64 { assert!(p.step(&boot_wait(&cfg, rep(ok, down, ok, s * 1000), Some(68 + s)), s * 1000).is_empty(), "s={s}"); }
+        assert!(p.step(&rep(ok, ok, ok, 421_000), 421_000).is_empty());
+
+        // A ward that never comes back still pages, PAGE_ROOM_MS after the grace.
+        let mut p = Pager::default();
+        let first = (0..3600u64).find(|s| !p.step(&boot_wait(&cfg, rep(ok, down, ok, s * 1000), Some(*s)), s * 1000).is_empty());
+        assert_eq!(first, Some(900 + PAGE_ROOM_MS / 1000));
+
+        // A removed file pages on the normal clock even right after boot.
+        fs::remove_file(&file).unwrap();
+        let mut p = Pager::default();
+        let first = (0..3600u64).find(|s| !p.step(&boot_wait(&cfg, rep(ok, down, ok, s * 1000), Some(*s)), s * 1000).is_empty());
+        assert_eq!(first, Some(PAGE_ROOM_MS / 1000));
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
