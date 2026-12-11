@@ -103,6 +103,21 @@ fn hidden(exe: &str) -> Command {
     c
 }
 
+/// Brain prep (the owner's feather, Dec 10 2026): when ATRIUM_BRAIN_PREP names a PowerShell script, run it hidden
+/// with -Ensure just before the brain chain is asked (qwen4-serve.ps1 starts Qwen4 on 8093 only when a fix
+/// really needs a brain). Busy or failed prep only goes to the log: the chain still runs and its next brain
+/// (Gemma) answers, so a fix never waits on the GPU.
+fn prep_brains() {
+    let Ok(script) = std::env::var("ATRIUM_BRAIN_PREP") else { return };
+    let mut c = hidden("powershell.exe");
+    c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", &script, "-Ensure"]);
+    match run(c, Duration::from_secs(600)) {
+        Ok((true, _)) => eprintln!("brain prep: {script} ready"),
+        Ok((false, out)) => eprintln!("brain prep: {script} not ready, chain falls back: {}", out.lines().last().unwrap_or("").trim()),
+        Err(e) => eprintln!("brain prep: {script} failed, chain falls back: {e}"),
+    }
+}
+
 /// Kill the child and everything it started (cargo spawns rustc and test binaries).
 fn kill_tree(ch: &mut std::process::Child) {
     #[cfg(windows)]
@@ -237,6 +252,7 @@ fn propose(repo: &Repo, wt: &str) -> Result<String, String> {
     }
     let rel = file.strip_prefix(wt).map(|p| p.display().to_string()).unwrap_or_else(|_| file.display().to_string());
     let failure = failure_text(&out, &test, 4000);
+    prep_brains();
     let specs = parse_specs(&std::fs::read_to_string(BRAINS).map_err(|e| format!("{BRAINS}: {e}"))?)?;
     let charter = "You are the ATRIUM fix agent. You propose one small, correct Rust fix. A strict verifier rejects \
                    anything that fails cargo check, clippy -D warnings or cargo test.";
@@ -320,6 +336,7 @@ fn attempt_task(repo: &Repo, wt: &str, task: &Task) -> Result<String, String> {
     if old.len() > MAX_SRC {
         return Err(format!("{} is {} bytes, too big to send whole", task.file, old.len()));
     }
+    prep_brains();
     let specs = parse_specs(&std::fs::read_to_string(BRAINS).map_err(|e| format!("{BRAINS}: {e}"))?)?;
     let charter = "You are the ATRIUM build agent. You make one small, correct Rust change with a test. A strict verifier \
                    rejects anything that fails cargo check, clippy -D warnings or cargo test.";
