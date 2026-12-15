@@ -30,6 +30,17 @@ retried on the next tick, never skipped). Its cursor is persisted, so a
 restarted supervisor never re-proposes -- and `qallow propose` is
 idempotent by job id anyway.
 
+Door mode (--door <atrium.toml>): instead of writing straight into
+limend's spool, each cue becomes an atrium-os JobRequest
+(`qallow propose --job-out --lamport`, job id = store key + the cue's
+DUCTEI lamport, so two cues from one device are two jobs) and goes through
+the job door (`atrium-os submit`): QHR pre-flight and signed chain, LIMEN
+through the same spool, then the receipt into Qallow. Job files and
+receipts land in <root>/state/door/. The [os] spool in that config must be
+<root>/spool, the spool limend here consumes. Submits run in the
+background (hidden on Windows) and their verdict and persist_state are
+logged when they finish.
+
 Cues:
   --inject          push one REM cue through the exact production
                     DucteiBridge path (ductei_bridge_smoke) at startup
@@ -43,12 +54,14 @@ from its own environment only; every proposal is `offline: true`.
 Usage:
   python scripts/atrium_up.py --root <dir> --limen <LIMEN checkout> \
       --qallow-cli <qallow binary> [--veyn <VEYN checkout>] \
-      [--veyn-daemon] [--inject] [--osc-cue] [--poll-ms 1000] [--once]
+      [--veyn-daemon] [--inject] [--osc-cue] [--poll-ms 1000] [--once] \
+      [--door <atrium.toml> [--atrium-os <atrium-os binary>]]
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import signal
@@ -61,6 +74,9 @@ from pathlib import Path
 
 REM_SCOPE = "veyn.rem_event"
 EXE = ".exe" if os.name == "nt" else ""
+# Door subprocesses never open a console window on Windows.
+HIDDEN = {"creationflags": 0x08000000} if os.name == "nt" else {}
+DOOR_EXIT = {0: "done", 1: "not submitted", 2: "needs approval", 3: "refused", 4: "failed"}
 
 
 def log(msg: str) -> None:
@@ -96,11 +112,92 @@ def send_osc_cue(port: int, device_id: str) -> None:
     log(f"OSC cue sent to udp/{port}: /oneiro/watch stage N2 -> REM ({device_id})")
 
 
+# --- Door (atrium-os) ---------------------------------------------------------
+def door_job_file(jobs_dir: Path, key: str, lamport: int) -> Path:
+    """Where `qallow propose --job-out` writes the job for one cue. Same key and
+    lamport, same file, so a re-proposal after a restart finds it."""
+    return jobs_dir / f"{hashlib.sha256(key.encode()).hexdigest()[:16]}-{lamport}.json"
+
+
+def receipt_output(rc: dict) -> dict:
+    """The lane's output inside a done receipt (status_json is {"status": "done", "detail": "<json>"})."""
+    try:
+        st = json.loads(rc.get("status_json") or "{}")
+        out = json.loads(st["detail"]) if st.get("status") == "done" else {}
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return {}
+    return out if isinstance(out, dict) else {}
+
+
+def summarize_receipt(rc: dict) -> str:
+    """One log line from an atrium-os JobReceipt."""
+    parts = [f"verdict {rc.get('verdict')}", f"persist_state {rc.get('persist_state')}",
+             f"tier {rc.get('tier')}", f"lane {rc.get('lane')}"]
+    if rc.get("backend"):
+        parts.append(f"backend {rc['backend']}")
+    out = receipt_output(rc)
+    if out.get("cached_from"):
+        parts.append(f"cache hit from {out['cached_from']}")
+    for why in ("reason", "persist_reason"):
+        if rc.get(why):
+            parts.append(f"{why}: {rc[why]}")
+    return ", ".join(parts)
+
+
+class Door:
+    """Hands job files to `atrium-os submit` in the background and reports each receipt."""
+
+    def __init__(self, atrium_os: Path, config: Path, state_dir: Path):
+        self.atrium_os, self.config = atrium_os, config
+        self.jobs = state_dir / "door" / "jobs"
+        self.receipts = state_dir / "door" / "receipts"
+        self.jobs.mkdir(parents=True, exist_ok=True)
+        self.receipts.mkdir(parents=True, exist_ok=True)
+        self.inflight: list[tuple[str, Path, subprocess.Popen]] = []
+        self.finished: list[dict] = []
+
+    def submit(self, job: Path) -> str:
+        job_id = json.loads(job.read_text())["id"]
+        out = self.receipts / f"{job_id}.json"
+        p = subprocess.Popen([str(self.atrium_os), "submit", str(self.config), str(job), "--out", str(out)],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **HIDDEN)
+        self.inflight.append((job_id, out, p))
+        log(f"door: submitted {job_id}")
+        return job_id
+
+    def reap(self, wait_s: float = 0.0) -> None:
+        """Log every submit that has finished; with wait_s, wait that long for the rest."""
+        until = time.monotonic() + wait_s
+        while True:
+            still = []
+            for job_id, out, p in self.inflight:
+                if p.poll() is None:
+                    still.append((job_id, out, p))
+                    continue
+                stdout, stderr = p.communicate()
+                rc = None
+                if out.exists():
+                    rc = json.loads(out.read_text())
+                elif stdout.strip().startswith("{"):
+                    rc = json.loads(stdout)
+                what = DOOR_EXIT.get(p.returncode, f"exit {p.returncode}")
+                if rc is None:
+                    log(f"door: {job_id} {what}, no receipt: {stderr.strip() or stdout.strip()}")
+                else:
+                    log(f"door: {job_id} {what}: {summarize_receipt(rc)}")
+                self.finished.append({"job_id": job_id, "exit": p.returncode, "receipt": rc})
+            self.inflight = still
+            if not self.inflight or time.monotonic() >= until:
+                return
+            time.sleep(0.1)
+
+
 # --- Proposer ---------------------------------------------------------------
 class Proposer:
     def __init__(self, qallow: Path, store: Path, spool: Path, veyn_log: Path, state_dir: Path,
-                 max_online: int = 0):
+                 max_online: int = 0, door: Door | None = None):
         self.qallow, self.store, self.spool, self.veyn_log = qallow, store, spool, veyn_log
+        self.door = door
         self.cursor_file = state_dir / "propose-cursor"
         self.cursor = int(self.cursor_file.read_text().strip()) if self.cursor_file.exists() else 0
         self.retry: dict[str, int] = {}
@@ -151,10 +248,15 @@ class Proposer:
                 key = f"{REM_SCOPE}|{e['key']}"
                 online = self.online_used < self.max_online
                 cmd = [str(self.qallow), "propose", str(self.store), key, str(self.spool)]
+                job = None
+                if self.door is not None:
+                    # One job per cue: the envelope's lamport makes repeat cues from one device distinct.
+                    job = door_job_file(self.door.jobs, key, int(e["lamport"]))
+                    cmd += [f"--job-out={job}", f"--lamport={int(e['lamport'])}"]
                 if online:
                     cmd.append("--online")
-                r = subprocess.run(cmd, capture_output=True, text=True)
-                if r.returncode == 0 and online and r.stdout.startswith("proposed:"):
+                r = subprocess.run(cmd, capture_output=True, text=True, **(HIDDEN if self.door else {}))
+                if r.returncode == 0 and online and r.stdout.startswith(("proposed:", "job:")):
                     self.online_used += 1
                     self.online_file.write_text(str(self.online_used))
                     log(f"hardware proposal {self.online_used}/{self.max_online} (limend env holds the token)")
@@ -166,9 +268,24 @@ class Proposer:
                         log(f"propose deferred ({n}x): {r.stderr.strip() or r.stdout.strip()}")
                     return
                 log(r.stdout.strip())
+                if job is not None and r.stdout.startswith("job:"):
+                    self.door.submit(job)
             self.cursor += 1
             self._off = end
             self.cursor_file.write_text(str(self.cursor))
+
+
+def door_spool(config: Path) -> Path | None:
+    """The [os] spool of a door config, or None when it cannot be read here."""
+    try:
+        import tomllib
+    except ImportError:
+        return None
+    try:
+        os_table = tomllib.loads(config.read_text(encoding="utf-8-sig")).get("os", {})
+    except (OSError, ValueError):
+        return None
+    return Path(os_table["spool"]) if "spool" in os_table else None
 
 
 # --- Supervisor ------------------------------------------------------------
@@ -253,14 +370,20 @@ def main() -> int:
                          "(token from limend's env only); capped by --max-online-jobs")
     ap.add_argument("--max-online-jobs", type=int, default=1,
                     help="hardware proposals allowed for this --root, persisted across restarts (default 1)")
+    ap.add_argument("--door", type=Path, default=None,
+                    help="atrium.toml with an [os] table: route every cue through the atrium-os job door")
+    ap.add_argument("--atrium-os", type=Path, default=None,
+                    help="atrium-os binary for --door (default: this checkout's target/debug)")
     args = ap.parse_args()
 
     ductei_root = Path(__file__).resolve().parent.parent
     relay = args.relay or ductei_root / "target" / "debug" / f"ductei-limen-relay{EXE}"
     qrelay = args.qallow_relay or ductei_root / "target" / "debug" / f"ductei-qallow-relay{EXE}"
-    for b in (relay, qrelay, args.qallow_cli):
+    atrium_os = args.atrium_os or ductei_root / "target" / "debug" / f"atrium-os{EXE}"
+    needed = [relay, qrelay, args.qallow_cli] + ([atrium_os, args.door] if args.door else [])
+    for b in needed:
         if not Path(b).exists():
-            print(f"missing binary: {b}")
+            print(f"missing binary or file: {b}")
             return 2
 
     root = args.root.resolve()
@@ -272,6 +395,16 @@ def main() -> int:
         d.mkdir(parents=True, exist_ok=True)
     log(f"root={root}")
     log(f"shared store={store}")
+
+    door = None
+    if args.door:
+        ds = door_spool(args.door)
+        # The door's QPU lane writes into its own [os] spool; limend here only reads <root>/spool.
+        if ds is not None and ds.resolve() != spool:
+            print(f"--door: [os] spool in {args.door} is {ds}, but this root's limend consumes {spool}; nothing started")
+            return 2
+        door = Door(atrium_os, args.door, root / "state")
+        log(f"door mode: cues go through {atrium_os.name} submit {args.door}")
 
     smoke_bin = None
     if args.inject or args.veyn_daemon:
@@ -300,7 +433,7 @@ def main() -> int:
             return 2
         log(f"online mode: up to {max_online} hardware proposal(s) for this root, rest offline")
     proposer = Proposer(args.qallow_cli, store, spool, veyn / "accepted.jsonl", root / "state",
-                        max_online=max_online)
+                        max_online=max_online, door=door)
     limend_env = dict(os.environ)
 
     if args.once:
@@ -309,8 +442,20 @@ def main() -> int:
         subprocess.run([str(qrelay), str(veyn), str(veyn_out), "--once", "--qallow-cli", str(args.qallow_cli),
                         "--store-dir", str(store)], check=True)
         proposer.tick()
+        if door is not None:
+            # A door submit waits on limend, and limend --once exits on an empty spool: let each
+            # submit spool its request (or finish from the cache) before limend takes one pass.
+            t = time.monotonic()
+            while door.inflight and time.monotonic() - t < 15 and not any(spool.joinpath("pending").glob("*.json")):
+                door.reap()
+                time.sleep(0.05)
         subprocess.run([sys.executable, "-m", "limen.limend", str(spool), "--once"], check=True,
                        cwd=args.limen, env=limend_env)
+        if door is not None:
+            door.reap(wait_s=150)
+            for job_id, _, p in door.inflight:
+                log(f"door: {job_id} still running after the pass; stopping it")
+                p.kill()
         subprocess.run([str(relay), str(spool), "--once"], check=True)
         subprocess.run([str(qrelay), str(limen_ductei), str(limen_out), "--once", "--qallow-cli", str(args.qallow_cli),
                         "--store-dir", str(store)], check=True)
@@ -348,6 +493,8 @@ def main() -> int:
         seen_certs: set[str] = set()
         while True:
             proposer.tick()
+            if door is not None:
+                door.reap()
             for c in (spool / "certs" / "sent").glob("*.json"):
                 if c.stem not in seen_certs:
                     seen_certs.add(c.stem)
@@ -357,6 +504,11 @@ def main() -> int:
     except KeyboardInterrupt:
         log("shutting down")
     finally:
+        if door is not None:
+            door.reap(wait_s=5)
+            for job_id, _, p in door.inflight:
+                log(f"door: {job_id} still in flight at shutdown; its receipt stays in the QHR chain")
+                p.terminate()
         sup.stop()
     return 0
 

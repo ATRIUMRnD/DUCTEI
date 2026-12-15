@@ -20,11 +20,13 @@
 //! Ahead-of-clock cache (offline requests only, where limend is a
 //! deterministic simulator): results are stored under
 //! `spool/qhr-cache/{key}.json`, keyed by a sha256 over the request minus
-//! `job_id`. A repeat request returns in microseconds with `cached: true` and
-//! the job id that produced it. `prefetch` spools a request now under
-//! `prefetch-{key16}` without waiting; the next `run` of the same request
-//! adopts that cert instead of spooling again. Hardware (non-offline)
-//! requests are never cached: a replayed hardware sample is not a new run.
+//! `job_id`. A repeat request returns in microseconds with `cached: true`,
+//! `job_id` set to the job that asked (so its receipt names its own job), and
+//! `cached_from` naming the job id that produced the result. `prefetch` spools
+//! a request now under `prefetch-{key16}` without waiting; the next `run` of
+//! the same request adopts that cert instead of spooling again. Hardware
+//! (non-offline) requests are never cached: a replayed hardware sample is not
+//! a new run.
 //!
 //! Exact check (QUBOs up to `exact_max_vars`): QHR brute-forces the optimum
 //! itself and reports `exact_energy`, `exact_assignment`, and
@@ -128,6 +130,16 @@ struct Request {
     offline: Option<bool>,
 }
 
+/// Mark a stored result as a cache hit for the job `asker`: `job_id` becomes
+/// the asking job (its receipt then names itself, not another run) and
+/// `cached_from` keeps the job id that actually produced the result.
+fn relabel_hit(v: &mut serde_json::Value, asker: &str) {
+    let producer = v.get("cached_from").cloned().unwrap_or_else(|| v.get("job_id").cloned().unwrap_or(serde_json::Value::Null));
+    v["cached"] = true.into();
+    v["cached_from"] = producer;
+    v["job_id"] = serde_json::Value::String(asker.to_string());
+}
+
 pub struct QpuLane { cfg: QpuConfig }
 
 impl QpuLane {
@@ -203,18 +215,20 @@ impl QpuLane {
         Ok(id)
     }
 
-    /// Cached result for `key`, or a prefetched cert adopted into the cache.
-    fn cached(&self, key: &str, r: &Request) -> Option<String> {
+    /// Cached result for `key`, or a prefetched cert adopted into the cache,
+    /// relabelled for the asking job `asker`. The stored copy keeps the
+    /// producer's job id; only the returned copy is relabelled.
+    fn cached(&self, key: &str, r: &Request, asker: &str) -> Option<String> {
         if let Ok(text) = std::fs::read_to_string(self.cache_path(key)) {
             let mut v: serde_json::Value = serde_json::from_str(&text).ok()?;
-            v["cached"] = true.into();
+            relabel_hit(&mut v, asker);
             return serde_json::to_string(&v).ok();
         }
         let c = CertSummary::from_json(&self.cert_text(&Self::prefetch_id(key))?.ok()?).ok()?;
         let detail = self.detail(&c, r);
         self.store(key, &detail);
         let mut v = detail;
-        v["cached"] = true.into();
+        relabel_hit(&mut v, asker);
         serde_json::to_string(&v).ok()
     }
 
@@ -282,7 +296,7 @@ impl Lane for QpuLane {
         let req: Request = serde_json::from_str(&job.payload).map_err(|e| e.to_string())?;
         let key = (self.cfg.cache && req.offline == Some(true)).then(|| cache_key(&req));
         if let Some(k) = &key {
-            if let Some(hit) = self.cached(k, &req) { return Ok(hit); }
+            if let Some(hit) = self.cached(k, &req, id) { return Ok(hit); }
         }
         let pending = self.dir("pending").join(format!("{id}.json"));
         let failed = self.dir("failed").join(format!("{id}.json"));

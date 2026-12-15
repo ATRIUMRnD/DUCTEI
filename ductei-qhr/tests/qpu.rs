@@ -157,6 +157,14 @@ fn done_json(r: &ductei_qhr::Report) -> serde_json::Value {
     serde_json::from_str(out).unwrap()
 }
 
+/// The one stored cache entry under `spool/qhr-cache`, as JSON.
+fn stored_cache_entry(d: &Path) -> serde_json::Value {
+    let entries: Vec<PathBuf> = std::fs::read_dir(d.join("spool/qhr-cache")).unwrap().filter_map(Result::ok)
+        .map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    serde_json::from_str(&std::fs::read_to_string(&entries[0]).unwrap()).unwrap()
+}
+
 #[test]
 fn exact_check_and_shots_to_optimum_ride_along() {
     let d = dir("exact");
@@ -181,18 +189,27 @@ fn repeat_offline_request_is_served_from_cache_without_spooling() {
     let mut q = open(&d, cfg);
     let first = done_json(&q.submit(&qjob("c1", SMOKE_QUBO, 3_000), &[]).unwrap());
     assert!(first.get("cached").is_none());
+    assert!(first.get("cached_from").is_none(), "a fresh run has no producer but itself");
     let t = Instant::now();
     let r2 = q.submit(&qjob("c2", SMOKE_QUBO, 3_000), &[]).unwrap();
     let hit = t.elapsed();
     let second = done_json(&r2);
     assert_eq!(second["cached"], true);
-    assert_eq!(second["job_id"], "c1", "a hit names the run that produced it");
+    assert_eq!(second["job_id"], "c2", "a hit is labelled with the job that asked, so its receipt names itself");
+    assert_eq!(second["cached_from"], "c1", "and still names the run that produced it");
     assert_eq!(second["success_probability"], first["success_probability"]);
     assert_eq!(done_count(&d), 1, "the repeat never reached limend");
+    // A third asker gets its own label too, and the producer is not lost.
+    let third = done_json(&q.submit(&qjob("c3", SMOKE_QUBO, 3_000), &[]).unwrap());
+    assert_eq!((third["job_id"].as_str(), third["cached_from"].as_str()), (Some("c3"), Some("c1")));
+    // The stored copy is never relabelled: it still belongs to the producer.
+    let stored = stored_cache_entry(&d);
+    assert_eq!(stored["job_id"], "c1");
+    assert!(stored.get("cached_from").is_none() && stored.get("cached").is_none(), "{stored}");
     // "Never reached limend" above is the real check. The time bound only guards against a hit that
     // waits on the spool; it is loose so a busy machine does not fail it (it was 15 ms and flaky).
     assert!(hit < Duration::from_millis(1_000), "cache hit took {hit:?}");
-    assert_eq!(q.receipts(Assurance::Verified).seq, 2, "a hit is still receipted");
+    assert_eq!(q.receipts(Assurance::Verified).seq, 3, "a hit is still receipted");
 }
 
 #[test]
@@ -252,9 +269,11 @@ fn prefetch_then_run_adopts_the_prefetched_cert() {
     let mut q = open(&d, cfg);
     let v = done_json(&q.submit(&qjob("p1", SMOKE_QUBO, 3_000), &[]).unwrap());
     assert_eq!(v["cached"], true);
-    assert_eq!(v["job_id"], id);
+    assert_eq!(v["job_id"], "p1", "the adopting job's receipt names itself");
+    assert_eq!(v["cached_from"], id, "and points at the prefetch that produced it");
     assert_eq!(v["exact_energy"], -2.0);
     assert_eq!(done_count(&d), 1, "only the prefetch ran");
+    assert_eq!(stored_cache_entry(&d)["job_id"], id, "the cache keeps the producer's id");
     // Now it is in the cache proper: prefetch reports the key, not a new spool.
     assert!(!lane.prefetch(SMOKE_QUBO).unwrap().starts_with("prefetch-"));
 }

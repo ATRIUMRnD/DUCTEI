@@ -64,19 +64,27 @@ impl Verdict {
 /// refused outright; irreversible effects need an explicit approval token.
 pub struct Canon { pub roots: Vec<PathBuf>, pub denied_drives: Vec<char> }
 
+/// Default roots: the E: working folders and their D: junctions. D:\ATRIUM and
+/// D:\dev are junctions to E:\ATRIUM and E:\dev, so both spellings name the
+/// same files; listing both lets configs use the real E: paths, which also
+/// avoids the junction refusal some processes hit under RedirectionGuard.
 impl Default for Canon {
     fn default() -> Self {
-        Self { roots: vec![PathBuf::from(r"D:\ATRIUM"), PathBuf::from(r"D:\dev")], denied_drives: vec!['C'] }
+        Self {
+            roots: vec![PathBuf::from(r"D:\ATRIUM"), PathBuf::from(r"D:\dev"), PathBuf::from(r"E:\ATRIUM"), PathBuf::from(r"E:\dev")],
+            denied_drives: vec!['C'],
+        }
     }
 }
 
 /// Optional overrides, read from `<state>/canon.toml`:
 /// ```toml
-/// roots = ['D:\ATRIUM', 'D:\dev', 'D:\LIMEN']
+/// roots = ['E:\ATRIUM', 'E:\dev', 'D:\ATRIUM', 'D:\dev', 'D:\LIMEN']
 /// denied_drives = ['C']
 /// ```
-/// Missing file or missing key keeps the default. The denied-drive list can
-/// only grow: `C` stays denied whatever the file says.
+/// Missing file or missing key keeps the default. `roots` replaces the default
+/// list. The denied-drive list can only grow: `C` stays denied whatever the
+/// file says.
 #[derive(Deserialize, Default)]
 struct CanonFile { #[serde(default)] roots: Option<Vec<PathBuf>>, #[serde(default)] denied_drives: Option<Vec<char>> }
 
@@ -269,6 +277,17 @@ mod tests {
     #[test] fn inside_roots_allowed() {
         assert_eq!(Canon::default().check(&t(Kind::Code, vec![Effect::Write(r"d:/atrium/DUCTEI/x.rs".into())]), &[]), Verdict::Allow);
     }
+    #[test] fn e_drive_working_roots_allowed_by_default() {
+        let c = Canon::default();
+        for p in [r"E:\ATRIUM\DUCTEI\x.rs", r"e:/dev/ductei-qhr-state", r"E:\ATRIUM", r"E:\dev\bin\atrium-os.exe"] {
+            assert_eq!(c.check(&t(Kind::Code, vec![Effect::Write(p.into())]), &[]), Verdict::Allow, "{p}");
+        }
+        // Only the two working folders: the rest of E: stays outside, prefixes and traversal too.
+        for p in [r"E:\VEYN\a", r"E:\ATRIUMX\a", r"E:\devtools\a", r"E:\dev\..\private\a", r"E:\"] {
+            assert!(matches!(c.check(&t(Kind::Code, vec![Effect::Read(p.into())]), &[]), Verdict::Deny(_)), "{p}");
+        }
+        assert!(matches!(c.check(&t(Kind::Code, vec![Effect::Read(r"C:\ATRIUM\a".into())]), &[]), Verdict::Deny(_)));
+    }
     #[test] fn commit_needs_approval_then_passes() {
         let task = t(Kind::Code, vec![Effect::Commit, Effect::Push]);
         assert_eq!(Canon::default().check(&task, &[]), Verdict::NeedsApproval(vec!["commit".into(), "push".into()]));
@@ -290,6 +309,8 @@ mod tests {
         assert!(c.denied_drives.contains(&'C') && c.denied_drives.contains(&'E'));
         assert_eq!(c.check(&t(Kind::Code, vec![Effect::Write(r"D:\LIMEN\a.py".into())]), &[]), Verdict::Allow);
         assert!(matches!(c.check(&t(Kind::Code, vec![Effect::Write(r"E:\a".into())]), &[]), Verdict::Deny(_)));
+        // File roots replace the defaults, so the default E: roots are gone too.
+        assert!(matches!(c.check(&t(Kind::Code, vec![Effect::Write(r"E:\ATRIUM\a".into())]), &[]), Verdict::Deny(_)));
         std::fs::write(dir.join("canon.toml"), "roots = ['C:\\Users']\n").unwrap();
         assert!(Canon::load(&dir).is_err());
         std::fs::remove_file(dir.join("canon.toml")).unwrap();
