@@ -110,7 +110,7 @@ fn run() -> Result<(), String> {
     }
     let encrypted = QFLTL_BUILD && !plaintext;
     let mode = if encrypted {
-        "qfltl (ML-KEM-768 + AES-256-GCM, mutual pin)"
+        "qfltl v4 (X25519 + ML-KEM-1024 + AES-256-GCM, mutual pin)"
     } else if QFLTL_BUILD {
         "PLAINTEXT (--plaintext given)"
     } else {

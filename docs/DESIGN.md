@@ -27,7 +27,7 @@ Channel, not merger. Per-repo adapters over shared structs.
 ## Crates
 | crate | role |
 |---|---|
-| `ductei-core` | Scope, ScopePolicy, Envelope, LogStore, Channel, SessionBound, `gate` (causal-delta), `transport` (TCP), `grpc` (feature), `quic` (feature), `pq` (feature: ML-KEM-768) |
+| `ductei-core` | Scope, ScopePolicy, Envelope, LogStore, Channel, SessionBound, `gate` (causal-delta), `transport` (TCP), `grpc` (feature), `quic` (feature) |
 | `ductei-limen` | LIMEN cert JSON -> `qallow.semantic.cert` envelopes (closed type) |
 | `ductei-qallow` | Envelope <-> Qallow QSW proto v1/v2 bytes (pure Rust, byte-compatible); `ingest` (Qallow-side merge seam) |
 | `ductei-veyn` | VEYN sensor/actuator events -> scoped envelopes. Narrow deny-by-default scopes (`veyn.rem_event`, `veyn.hrv`, `veyn.sensor.*`, `veyn.actuator.watch`); `Adapter` applies a per-scope `CoalescePolicy` (HRV sampled to 1/min) before conversion so raw firehose stays inside VEYN |
@@ -62,7 +62,7 @@ persistence-first ack contract, same `Channel` on the receiving side:
   (`generate_self_signed`) that clients pin by DER bytes out-of-band.
 
 ## Post-quantum transport crypto
-The ML-KEM-768 transport encryption lives in QFLTL's `qfltl-crypto` crate and is used by `ductei-sync --features qfltl` (mutually authenticated, forward-secret handshake; see `ductei-sync/src/qfltl_transport.rs`). The earlier unused `ductei_core::pq` wrapper was removed so the stack has one ML-KEM implementation.
+The hybrid X25519 + ML-KEM-1024 transport encryption (handshake v4) lives in QFLTL's `qfltl-crypto` crate and is used by `ductei-sync --features qfltl` (mutually authenticated, forward-secret handshake; see `ductei-sync/src/qfltl_transport.rs`). The earlier unused `ductei_core::pq` wrapper was removed so the stack has one ML-KEM implementation.
 
 ## QSW proto v2
 `ductei_qallow::v2`: scopes as a length-prefixed native wire field instead
@@ -128,7 +128,7 @@ watch-shaped `/oneiro/watch` OSC cue).
   - gRPC two-node loopback (accept, scope-denied nack) over `tonic`
   - QUIC two-node loopback (accept, scope-denied nack) over `quinn`,
     self-signed cert pinned by DER bytes
-  - ML-KEM-768 encapsulate/decapsulate shared-secret agreement
+  - QUIC offers the hybrid X25519MLKEM768 key exchange first
 - Conformance oracle: PASS (Qallow's C `qsw_decode()` fed one byte at a
   time accepts the Rust HELLO/HELLO_ACK/ENVELOPE/BATCH_END/BYE stream) —
   unaffected by any of the above; v1 encode/decode functions untouched
@@ -144,7 +144,7 @@ gcc -I<qallow>/include -o conformance/verify conformance/verify.c <qallow>/src/m
 ## Known gaps (historical)
 - Outside DUCTEI, blocking the full loop: the LIMEN README patch is
   unapplied, and ML-KEM has no evaluated LIMEN-side counterpart yet
-  (DUCTEI's own `pq` feature adds ML-KEM-768 for transport key exchange,
+  (DUCTEI's own transport key exchange is the QFLTL v4 hybrid in `ductei-sync`,
   independent of that).
 
 ## Roadmap (historical)

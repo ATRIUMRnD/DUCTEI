@@ -34,7 +34,7 @@
 //! Peer identity and app-level encryption (formerly "ATRIUM Task 6, not in
 //! scope here"): with the `qfltl` feature on, see [`qfltl_transport`]. It
 //! wraps the TCP connection in QFLTL's post-quantum session crypto
-//! (ML-KEM-768 + HKDF-SHA256 + AES-256-GCM) and refuses to complete a
+//! (X25519 + ML-KEM-1024 + HKDF-SHA384 + AES-256-GCM) and refuses to complete a
 //! handshake with a peer whose public key isn't pinned, on top of (not
 //! instead of) the source IP allow-list below. With `qfltl` off, the only
 //! peer check remains the source IP allow-list, meaningful on a

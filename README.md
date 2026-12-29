@@ -42,7 +42,7 @@ cargo build -p ductei-mcp --release --features sign
 .\target\release\ductei-mcp-gate.exe verify .\ductei --fingerprint 0000000000000000000000000000000000000000000000000000000000000000
 ```
 
-Replace the zeros with the fingerprint the gate prints on its first signed run. Config format, key pinning and anchoring are covered in [ductei-mcp/README.md](ductei-mcp/README.md).
+Replace the zeros with the fingerprint the gate prints on its first signed run. Without an anchor from the second machine this exits 3 (intact, but a cut tail cannot be ruled out); add `--anchor-file` for a full pass, or `--allow-unanchored` to accept the gap. Config format, key pinning and anchoring are covered in [ductei-mcp/README.md](ductei-mcp/README.md).
 
 ---
 
@@ -76,7 +76,7 @@ This is not a demo. The author's own machines have run on it daily since October
 | Crate | Role |
 |---|---|
 | `ductei-core` | Scopes, envelopes, the append-only log, the channel, bounded sessions, the ordering gate, TCP transport (gRPC and QUIC behind features) |
-| `ductei-sync` | Peer sync between machines over a mutually authenticated, post-quantum (ML-KEM-768) encrypted link |
+| `ductei-sync` | Peer sync between machines over a mutually authenticated, post-quantum hybrid (X25519 + ML-KEM-1024) encrypted link |
 | `ductei-braid` | Three hash-chained ledgers that anchor each other |
 
 **Gates and receipts**
