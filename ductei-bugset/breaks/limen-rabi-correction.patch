@@ -1,0 +1,18 @@
+diff --git a/limen/analog/backends/neutral_atom.py b/limen/analog/backends/neutral_atom.py
+index 76b7e9214158b8466b79c0fe65b427578bbc8141..02cbecdb5e7f58287a4a147a2e86bf6ae169f9eb 100644
+--- a/limen/analog/backends/neutral_atom.py
++++ b/limen/analog/backends/neutral_atom.py
+@@ -596,12 +596,7 @@ def run_neutral_atom(
+     if delta_model is not None:
+         detunings = delta_model.apply_detuning_correction(detunings)
+ 
+-    # Pre-distort the global Rabi drive against the device's measured error.
+-    rabi_frequency = (
+-        delta_model.apply_rabi_correction(_OMEGA_MHZ)
+-        if delta_model is not None
+-        else _OMEGA_MHZ
+-    )
++    rabi_frequency = _OMEGA_MHZ
+ 
+     # Native realizability (Theorem 2): vdW realises only positive ZZ (sign
+     # condition), AND the required distances must be 2-D embeddable (geometry

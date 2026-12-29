@@ -1,0 +1,39 @@
+diff --git a/ductei-core/src/lib.rs b/ductei-core/src/lib.rs
+index ccb8f088451675d91349f094d9c79643db143fc7..a4462ca79421b24f5447b8fd0662aa98af1c2a82 100644
+--- a/ductei-core/src/lib.rs
++++ b/ductei-core/src/lib.rs
+@@ -191,11 +191,6 @@ impl Channel {
+ 
+ /// I/O-free session accounting, split out of `Session` so the
+ /// bounded-session invariant can be model-checked (see proofs.rs).
+-///
+-/// Overflow-safe by construction: a cost that would overflow the running
+-/// total is denied, never wrapped. (Before this split, `cost + spent`
+-/// wrapped in release builds, so a `u64::MAX` cost slipped past any
+-/// deadline and reset the reported total to 0.)
+ #[derive(Debug, Clone, Copy)]
+ struct SessionBudget {
+     bound: SessionBound,
+@@ -215,18 +210,14 @@ impl SessionBudget {
+             if self.sent >= m { self.closed = true; return Err(ChannelError::BoundReached); }
+         }
+         if let Some(d) = self.bound.cost_deadline {
+-            match self.cost.checked_add(cost) {
+-                Some(total) if total <= d => {}
+-                _ => { self.closed = true; return Err(ChannelError::BoundReached); }
+-            }
++            if self.cost + cost > d { self.closed = true; return Err(ChannelError::BoundReached); }
+         }
+         Ok(())
+     }
+-    /// Record a send the channel actually accepted. Saturating so a session
+-    /// with only one bound set can't panic or wrap on the other counter.
++    /// Record a send the channel actually accepted.
+     fn commit(&mut self, cost: u64) {
+-        self.sent = self.sent.saturating_add(1);
+-        self.cost = self.cost.saturating_add(cost);
++        self.sent += 1;
++        self.cost += cost;
+     }
+ }
+ 

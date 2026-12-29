@@ -1,0 +1,69 @@
+diff --git a/atrium-ctl/src/fleet.rs b/atrium-ctl/src/fleet.rs
+index c237cd1ed72d214c9a46d53dd6dc947ef209f28c..6a6ff31e833318a341128f0e2c13a8c6370a7eb3 100644
+--- a/atrium-ctl/src/fleet.rs
++++ b/atrium-ctl/src/fleet.rs
+@@ -644,45 +644,22 @@ pub fn parse_command(text: &str) -> Option<Vec<String>> {
+ /// Read-only on the audit file. The cursor is a byte offset kept in
+ /// `cursor_file`: the first run starts at the end (no flood of history), a
+ /// file that shrank (rotated) restarts at 0, and only whole lines are taken.
+-/// A line pages only when its own `event` field is one of PAGE_EVENTS. Matching
+-/// the word anywhere in the line paged on tool calls whose arguments merely
+-/// mentioned it (a memory note about these very alerts), so it is never done.
+ pub fn mcp_audit_alerts(audit: &std::path::Path, cursor_file: &std::path::Path) -> Vec<String> {
++    // Filter on the FULL line (the ua field sits at the end, past any display cut), then truncate.
+     tail_new_full(audit, cursor_file).into_iter()
+-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(&l).ok())
+-        .filter(|v| v["event"].as_str().is_some_and(|e| PAGE_EVENTS.contains(&e)) && !is_own_probe(v))
+-        .map(|v| alert_line(&v))
++        .filter(|l| l.contains("unauthorized") && !is_own_probe(l))
++        .map(|l| l.chars().take(300).collect())
+         .collect()
+ }
+ 
+-/// Audit events that page the phone: a request turned away for a missing or wrong token.
+-pub const PAGE_EVENTS: &[&str] = &["unauthorized", "gpu_unauthorized"];
+-/// Chain bookkeeping that means nothing on a phone screen (it stays in the audit chain).
+-const ALERT_SKIP_KEYS: &[&str] = &["event", "hash", "prev", "ts"];
+-/// Each field is capped on its own, so a long user agent can no longer push
+-/// the rest of the hit off the end. The message as a whole is never cut;
+-/// `split_message` sends it in parts when it is long.
+-pub const ALERT_VALUE_CHARS: usize = 200;
+-
+-/// One readable line per hit: "unauthorized | method: POST | remote: ... | ua: ...".
+-pub fn alert_line(v: &serde_json::Value) -> String {
+-    let mut parts = vec![v["event"].as_str().unwrap_or("?").to_string()];
+-    if let Some(m) = v.as_object() {
+-        for (k, val) in m {
+-            if ALERT_SKIP_KEYS.contains(&k.as_str()) { continue; }
+-            let s = match val { serde_json::Value::String(s) => s.clone(), other => other.to_string() };
+-            parts.push(format!("{k}: {}", s.chars().take(ALERT_VALUE_CHARS).collect::<String>()));
+-        }
+-    }
+-    parts.join(" | ")
+-}
+-
+ /// Our own funnel watchdog (atrium-mcp\funnel-watchdog.ps1) probes /mcp every
+ /// 5 min without a token on purpose (a 401 proves the endpoint is alive). Those
+ /// hits stay in the audit chain; they just don't page the phone.
+ pub const OWN_PROBE_UA: &str = "atrium-funnel-watchdog/";
+-fn is_own_probe(v: &serde_json::Value) -> bool {
+-    v["ua"].as_str().is_some_and(|u| u.starts_with(OWN_PROBE_UA))
++fn is_own_probe(line: &str) -> bool {
++    serde_json::from_str::<serde_json::Value>(line).ok()
++        .and_then(|v| v["ua"].as_str().map(|u| u.starts_with(OWN_PROBE_UA)))
++        .unwrap_or(false)
+ }
+ 
+ /// Every new whole line of `file` since the cursor (same cursor rules as above).
+@@ -943,9 +920,8 @@ impl Fleet {
+             if let Some(a) = &self.fc.mcp_audit {
+                 let hits = mcp_audit_alerts(a, &self.dir.join("mcp-audit-cursor"));
+                 if !hits.is_empty() {
+-                    let mut msg = format!("ALERT atrium-mcp: {} refused request(s) on the public /mcp endpoint (no or wrong token)\n", hits.len());
+-                    for h in hits.iter().take(5) { msg += h; msg.push_str("\n\n"); }
+-                    if hits.len() > 5 { msg += &format!("(+{} more in the audit chain)\n", hits.len() - 5); }
++                    let mut msg = format!("ALERT atrium-mcp: {} unauthorized request(s) on the public /mcp endpoint\n", hits.len());
++                    for h in hits.iter().take(5) { msg += h; msg.push('\n'); }
+                     tg_send(&tok, chat, &msg);
+                     self.record("alert: mcp unauthorized", false, &msg);
+                 }

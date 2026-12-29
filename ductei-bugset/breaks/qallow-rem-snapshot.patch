@@ -1,0 +1,17 @@
+diff --git a/core/qallow-veyn-bridge/src/lib.rs b/core/qallow-veyn-bridge/src/lib.rs
+index 5676b2e8b4cbcec8209feade9c5b5b219742f3a4..56596a0af607faf9805041b3aa42c8b49892b5dd 100644
+--- a/core/qallow-veyn-bridge/src/lib.rs
++++ b/core/qallow-veyn-bridge/src/lib.rs
+@@ -180,12 +180,6 @@ fn should_trigger_snapshot(event: &VeynEvent) -> bool {
+     if event.metric == "sleep_stage" && event.value == 3.0 {
+         return true;
+     }
+-    // New discrete cues
+-    if (event.metric == "rem_detected" || event.metric == "veyn.rem_event")
+-        && event.value == 1.0
+-    {
+-        return true;
+-    }
+     false
+ }
+ 

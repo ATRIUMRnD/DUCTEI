@@ -1,0 +1,48 @@
+diff --git a/limen/core/ir.py b/limen/core/ir.py
+index d27111449c77dc5804eb6a3c5558414fa9a0807e..76cfa51762f4425fcc9d1a1feede7b3881662b4e 100644
+--- a/limen/core/ir.py
++++ b/limen/core/ir.py
+@@ -111,7 +111,7 @@ class LogicalGraph:
+         errors: list[str] = []
+         known = {v.name for v in self.variables}
+ 
+-        seen: set[frozenset[str]] = set()
++        seen: set[tuple[str, str]] = set()
+         for idx, ix in enumerate(self.interactions):
+             if ix.i not in known:
+                 errors.append(
+@@ -121,7 +121,7 @@ class LogicalGraph:
+                 errors.append(
+                     f"Interaction[{idx}]: unknown variable '{ix.j}'"
+                 )
+-            key = frozenset([ix.i, ix.j])
++            key = (ix.i, ix.j)
+             if key in seen:
+                 errors.append(
+                     f"Interaction[{idx}]: duplicate interaction ({ix.i!r}, {ix.j!r})"
+diff --git a/tests/test_bugset_ir_duplicates.py b/tests/test_bugset_ir_duplicates.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..41e8e8b02fbf69f3055de9cc38768ae1aa3e9697
+--- /dev/null
++++ b/tests/test_bugset_ir_duplicates.py
+@@ -0,0 +1,20 @@
++"""Added by the bug set: the original fix (1ba3c9c) landed without a test."""
++from limen.core.ir import Interaction, LogicalGraph, Variable
++
++
++def _graph(*pairs):
++    names = sorted({n for p in pairs for n in p})
++    return LogicalGraph(
++        variables=[Variable(name=n, domain="binary") for n in names],
++        interactions=[Interaction(i=i, j=j, weight=1.0) for i, j in pairs],
++        metadata={},
++    )
++
++
++def test_reversed_duplicate_is_reported():
++    errors = _graph(("a", "b"), ("b", "a")).validate()
++    assert any("duplicate interaction" in e for e in errors), errors
++
++
++def test_distinct_pairs_are_accepted():
++    assert _graph(("a", "b"), ("b", "c"), ("a", "a")).validate() == []

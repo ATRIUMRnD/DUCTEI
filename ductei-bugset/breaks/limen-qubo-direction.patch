@@ -1,0 +1,34 @@
+diff --git a/limen/frontends/pyqubo.py b/limen/frontends/pyqubo.py
+index cf702c61679140c1950480ab3f156bb1a567d848..0fd42c325eedfdb3f5eed41262e1c7ddaa75638a 100644
+--- a/limen/frontends/pyqubo.py
++++ b/limen/frontends/pyqubo.py
+@@ -31,10 +31,8 @@ def _build_graph(
+ 
+     variables = [Variable(name=n, domain="binary") for n in sorted(names)]
+     interactions = [
+-        Interaction(i=min(i, j), j=max(i, j), weight=float(w))
+-        for (i, j), w in sorted(
+-            ((( min(k), max(k) ), v) for k, v in qubo_dict.items())
+-        )
++        Interaction(i=i, j=j, weight=float(w))
++        for (i, j), w in sorted(qubo_dict.items())
+     ]
+ 
+     graph = LogicalGraph(variables=variables, interactions=interactions, metadata=metadata)
+diff --git a/tests/test_bugset_qubo_direction.py b/tests/test_bugset_qubo_direction.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..87d6a75a93b7abb29eb8d562bac4d62e12c746cd
+--- /dev/null
++++ b/tests/test_bugset_qubo_direction.py
+@@ -0,0 +1,11 @@
++"""Added by the bug set: the original fix (106326e) landed without a test."""
++from limen.frontends.pyqubo import from_qubo_dict
++
++
++def test_reversed_key_is_stored_low_name_first():
++    graph = from_qubo_dict({("b", "a"): 2.0, ("a", "c"): 1.0, ("c", "c"): -1.0})
++    assert sorted((x.i, x.j, x.weight) for x in graph.interactions) == [
++        ("a", "b", 2.0),
++        ("a", "c", 1.0),
++        ("c", "c", -1.0),
++    ]

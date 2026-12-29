@@ -1,0 +1,31 @@
+diff --git a/ductei-qhr/src/qpu.rs b/ductei-qhr/src/qpu.rs
+index 64e96bfec11dabb29ba52ee6a8e32329e6c55c9c..20e0ac9f0dc59283e5fe227880da6268df7835d7 100644
+--- a/ductei-qhr/src/qpu.rs
++++ b/ductei-qhr/src/qpu.rs
+@@ -167,21 +167,12 @@ impl QpuLane {
+     }
+     fn cache_path(&self, key: &str) -> PathBuf { self.dir("qhr-cache").join(format!("{key}.json")) }
+ 
+-    /// The cert for `id`, wherever it is now. When a ductei-limen-relay tails
+-    /// the same spool (the live loop), it archives each cert into certs/sent/
+-    /// once it is on the channel, possibly between two reads here. `None`: no
+-    /// cert yet. `Some(Err)`: seen but not readable this instant; poll again.
++    /// The cert for `id`. `None`: no cert yet. `Some(Err)`: seen but not
++    /// readable this instant; poll again.
+     fn cert_text(&self, id: &str) -> Option<Result<String, String>> {
+-        let name = format!("{id}.json");
+-        let mut last = None;
+-        for p in [self.dir("certs").join(&name), self.dir("certs").join("sent").join(&name)] {
+-            if !p.exists() { continue; }
+-            match read_settled(&p) {
+-                Ok(t) => return Some(Ok(t)),
+-                Err(e) => last = Some(Err(e)),
+-            }
+-        }
+-        last
++        let p = self.dir("certs").join(format!("{id}.json"));
++        if !p.exists() { return None; }
++        Some(read_settled(&p))
+     }
+     fn prefetch_id(key: &str) -> String { format!("prefetch-{}", &key[..16]) }
+ 

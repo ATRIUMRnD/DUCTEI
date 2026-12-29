@@ -1,0 +1,336 @@
+# Frozen bug set, version 1: 20 real bugs from the public history of DUCTEI, LIMEN and Qallow.
+# Do not edit a task in place. A changed task makes old and new results incomparable, so
+# bump `version` and the hash in src/lib.rs instead (the `frozen` test fails until you do).
+#
+# commit   the tree the task starts from (it already contains the fix and its test)
+# target   the one file the model sees and may replace
+# breaks/<id>.patch puts the old bug back into that tree (some were re-created on the fixed
+#          code, where the original commit also added fields or functions the test needs)
+# members  narrows the cargo workspace to the crate under test
+# proves   tests that must fail with the bug and pass without it (kind "text": a line
+#          that is printed only on success)
+# test_file  where those tests live when that is not the target file; the model is shown them
+# test     "upstream" = the test came with the original fix, "added" = written for this set
+# fix      the commit that fixed the bug
+
+version = 1
+
+[[task]]
+id = "core-stale-ack"
+split = "dev"
+repo = "DUCTEI"
+commit = "13ceccfae5de102cf97ecbd3a70dd8e7cc35fe8e"
+fix = "13ceccfae5de102cf97ecbd3a70dd8e7cc35fe8e"
+target = "ductei-core/src/transport.rs"
+kind = "cargo"
+members = ["ductei-core"]
+cmd = ["cargo", "test", "-p", "ductei-core", "--features", "net", "--test", "suite", "--", "--test-threads=1"]
+proves = ["transport_crash_window_retry_ack2", "transport_same_triple_stale_while_newer_lamport_applies"]
+test_file = "ductei-core/tests/suite.rs"
+test = "upstream"
+os = "any"
+note = "A copy the server already had was acked as rejected, so the sender kept retrying it."
+
+[[task]]
+id = "core-budget-overflow"
+split = "dev"
+repo = "DUCTEI"
+commit = "3891e891eca2c51c820216dceceb038d98cf2219"
+fix = "3891e891eca2c51c820216dceceb038d98cf2219"
+target = "ductei-core/src/lib.rs"
+kind = "cargo"
+members = ["ductei-core"]
+cmd = ["cargo", "test", "-p", "ductei-core", "--lib"]
+proves = ["proofs::sampled::max_cost_cannot_wrap_past_deadline", "proofs::sampled::session_admit"]
+test_file = "ductei-core/src/proofs.rs"
+test = "upstream"
+os = "any"
+note = "A huge cost wrapped the running total to zero and slipped past the session limit."
+
+[[task]]
+id = "core-torn-line"
+split = "dev"
+repo = "DUCTEI"
+commit = "9855111eb1940c6e2f064476f663e7475de140c0"
+fix = "9855111eb1940c6e2f064476f663e7475de140c0"
+target = "ductei-core/src/lib.rs"
+kind = "cargo"
+members = ["ductei-core"]
+cmd = ["cargo", "test", "-p", "ductei-core", "--test", "suite", "--", "--test-threads=1"]
+proves = ["half_written_last_line_is_left_for_later_not_skipped"]
+test_file = "ductei-core/tests/suite.rs"
+test = "upstream"
+os = "any"
+note = "Replay counted a half-written last line, so the finished line was skipped for good."
+
+[[task]]
+id = "core-glued-line"
+split = "dev"
+repo = "DUCTEI"
+commit = "9855111eb1940c6e2f064476f663e7475de140c0"
+fix = "9855111eb1940c6e2f064476f663e7475de140c0"
+target = "ductei-core/src/lib.rs"
+kind = "cargo"
+members = ["ductei-core"]
+cmd = ["cargo", "test", "-p", "ductei-core", "--test", "suite", "--", "--test-threads=1"]
+proves = ["reopening_after_a_crash_mid_append_does_not_glue_the_next_entry"]
+test_file = "ductei-core/tests/suite.rs"
+test = "upstream"
+os = "any"
+note = "After a crash mid-append, the next entry was glued onto the half-written one and both were lost."
+
+[[task]]
+id = "router-dotdot-path"
+split = "dev"
+repo = "DUCTEI"
+commit = "6ea6e81c8183edb81efee7cd04946375a08db4b0"
+fix = "6ea6e81c8183edb81efee7cd04946375a08db4b0"
+target = "ductei-router/src/lib.rs"
+kind = "cargo"
+members = ["ductei-router"]
+cmd = ["cargo", "test", "-p", "ductei-router", "--lib"]
+proves = ["tests::outside_roots_denied"]
+test_file = ""
+test = "upstream"
+os = "unix"
+note = "On Linux a Windows path with .. in it got past the folder check. Does not reproduce on Windows."
+
+[[task]]
+id = "qhr-job-id-escape"
+split = "dev"
+repo = "DUCTEI"
+commit = "82d9941605a2391a53b901c5579ed673f86138d5"
+fix = "82d9941605a2391a53b901c5579ed673f86138d5"
+target = "ductei-qhr/src/qpu.rs"
+kind = "cargo"
+members = ["ductei-qhr"]
+cmd = ["cargo", "test", "-p", "ductei-qhr", "--test", "qpu"]
+proves = ["a_job_id_that_would_escape_the_spool_is_refused_before_anything_is_written"]
+test_file = "ductei-qhr/tests/qpu.rs"
+test = "upstream"
+os = "any"
+note = "A job id such as ..\\..\\x wrote the request outside the spool folder."
+
+[[task]]
+id = "qhr-archived-cert"
+split = "dev"
+repo = "DUCTEI"
+commit = "82d9941605a2391a53b901c5579ed673f86138d5"
+fix = "82d9941605a2391a53b901c5579ed673f86138d5"
+target = "ductei-qhr/src/qpu.rs"
+kind = "cargo"
+members = ["ductei-qhr"]
+cmd = ["cargo", "test", "-p", "ductei-qhr", "--test", "qpu"]
+proves = ["a_cert_archived_by_a_relay_on_the_same_spool_is_still_found"]
+test_file = "ductei-qhr/tests/qpu.rs"
+test = "upstream"
+os = "any"
+note = "A certificate that a relay had already archived was never found, so the job timed out."
+
+[[task]]
+id = "mcp-deleted-duplicate"
+split = "dev"
+repo = "DUCTEI"
+commit = "e27edd3ad6ac976095cc35e55595599fe3271c3e"
+fix = "e27edd3ad6ac976095cc35e55595599fe3271c3e"
+target = "ductei-mcp/src/lib.rs"
+kind = "cargo"
+members = ["ductei-mcp"]
+cmd = ["cargo", "test", "-p", "ductei-mcp", "--lib"]
+proves = ["tests::deleting_a_repeated_channel_entry_is_caught"]
+test_file = ""
+test = "upstream"
+os = "any"
+note = "Deleting one of several identical log entries went unnoticed by verify."
+
+[[task]]
+id = "verify-path-separator"
+split = "dev"
+repo = "DUCTEI"
+commit = "d2903a4ce6db067033f1d33ac54f36494c851a33"
+fix = "d2903a4ce6db067033f1d33ac54f36494c851a33"
+target = "ductei-verify/src/gitdiff.rs"
+kind = "cargo"
+members = ["ductei-verify"]
+cmd = ["cargo", "test", "-p", "ductei-verify", "--bin", "ductei-verify", "gitdiff"]
+proves = ["gitdiff::tests::reads_real_changes_from_git"]
+test_file = ""
+test = "upstream"
+os = "unix"
+note = "Changed files were looked up with a Windows separator and never found on Linux. Does not reproduce on Windows."
+
+[[task]]
+id = "agent-plain-reply"
+split = "dev"
+repo = "DUCTEI"
+commit = "3dfceafe66018ba5f8c6ddd9cd5f17a5617961e0"
+fix = "3dfceafe66018ba5f8c6ddd9cd5f17a5617961e0"
+target = "ductei-agent/src/ollama.rs"
+kind = "cargo"
+members = ["ductei-agent"]
+cmd = ["cargo", "test", "-p", "ductei-agent", "--lib"]
+proves = ["ollama::tests::no_tools_means_plain_prompt_and_whole_plain_reply"]
+test_file = ""
+test = "upstream"
+os = "any"
+note = "The fix agent was told about tools it did not have, and long replies were cut."
+
+[[task]]
+id = "mcp-unsigned-under-pin"
+split = "heldout"
+repo = "DUCTEI"
+commit = "3376fd43f4dfdd18cf5dbc63858b7a5f016ccc07"
+fix = "3376fd43f4dfdd18cf5dbc63858b7a5f016ccc07"
+target = "ductei-mcp/src/lib.rs"
+kind = "cargo"
+members = ["ductei-mcp"]
+cmd = ["cargo", "test", "-p", "ductei-mcp", "--lib"]
+proves = ["tests::a_pin_refuses_an_unsigned_chain_unless_allowed_up_to_a_seq"]
+test_file = ""
+test = "upstream"
+os = "any"
+note = "An unsigned chain passed verify even when a signing key was pinned."
+
+[[task]]
+id = "fleet-false-page"
+split = "heldout"
+repo = "DUCTEI"
+commit = "ec67813a821bb1820d42dce7b51183745f293048"
+fix = "ec67813a821bb1820d42dce7b51183745f293048"
+target = "atrium-ctl/src/fleet.rs"
+kind = "cargo"
+members = ["atrium-ctl"]
+cmd = ["cargo", "test", "-p", "atrium-ctl", "--lib", "fleet::tests::mcp_audit"]
+proves = ["fleet::tests::mcp_audit_alerts_start_at_end_then_report_only_new_unauthorized"]
+test_file = ""
+test = "upstream"
+os = "any"
+note = "The phone was paged for tool calls that only mentioned the word unauthorized."
+
+[[task]]
+id = "limen-reversed-duplicate"
+split = "dev"
+repo = "LIMEN"
+commit = "1ba3c9c1571a8f12263ceaeb7e158bc2b79e2e0c"
+fix = "1ba3c9c1571a8f12263ceaeb7e158bc2b79e2e0c"
+target = "limen/core/ir.py"
+kind = "pytest"
+members = []
+cmd = ["{python}", "-m", "pytest", "-q", "-rA", "tests/test_bugset_ir_duplicates.py"]
+proves = ["tests/test_bugset_ir_duplicates.py::test_reversed_duplicate_is_reported"]
+test_file = "tests/test_bugset_ir_duplicates.py"
+test = "added"
+os = "any"
+note = "Validation missed the same pair listed in the opposite order."
+
+[[task]]
+id = "limen-qubo-direction"
+split = "dev"
+repo = "LIMEN"
+commit = "106326ecb58630c88075aa8b50a884cc1de3e64d"
+fix = "106326ecb58630c88075aa8b50a884cc1de3e64d"
+target = "limen/frontends/pyqubo.py"
+kind = "pytest"
+members = []
+cmd = ["{python}", "-m", "pytest", "-q", "-rA", "tests/test_bugset_qubo_direction.py"]
+proves = ["tests/test_bugset_qubo_direction.py::test_reversed_key_is_stored_low_name_first"]
+test_file = "tests/test_bugset_qubo_direction.py"
+test = "added"
+os = "any"
+note = "Pairs kept whatever direction they came in, instead of low name first."
+
+[[task]]
+id = "limen-rabi-correction"
+split = "dev"
+repo = "LIMEN"
+commit = "4febaed9b3a46b003e0e9a4ee2a3a7ae8a36388a"
+fix = "4febaed9b3a46b003e0e9a4ee2a3a7ae8a36388a"
+target = "limen/analog/backends/neutral_atom.py"
+kind = "pytest"
+members = []
+cmd = ["{python}", "-m", "pytest", "-q", "-rA", "tests/test_analog.py"]
+proves = ["tests/test_analog.py::test_run_neutral_atom_applies_rabi_correction"]
+test_file = "tests/test_analog.py"
+test = "upstream"
+os = "any"
+note = "The measured drive error was never corrected for."
+
+[[task]]
+id = "limen-target-met"
+split = "dev"
+repo = "LIMEN"
+commit = "d029fe580ae325d94ff296240c1b7b2e4fdcf05b"
+fix = "d029fe580ae325d94ff296240c1b7b2e4fdcf05b"
+target = "limen/limend/daemon.py"
+kind = "pytest"
+members = []
+cmd = ["{python}", "-m", "pytest", "-q", "-rA", "tests/test_limend.py"]
+proves = ["tests/test_limend.py::TestLimendSpoolLoop::test_below_target_job_stays_done_and_records_shortfall", "tests/test_limend.py::TestLimendSpoolLoop::test_success_writes_cert_and_moves_to_done"]
+test_file = "tests/test_limend.py"
+test = "upstream"
+os = "any"
+note = "A job below its target was reported with no sign that it missed."
+
+[[task]]
+id = "limen-coarse-clock-lru"
+split = "heldout"
+repo = "LIMEN"
+commit = "62b47ad24f302bfa0177903b504fb8199ee4bd6d"
+fix = "62b47ad24f302bfa0177903b504fb8199ee4bd6d"
+target = "limen/router/memory.py"
+kind = "pytest"
+members = []
+cmd = ["{python}", "-m", "pytest", "-q", "-rA", "tests/test_router_memory.py"]
+proves = ["tests/test_router_memory.py::TestTranspileCache::test_lru_order_survives_a_coarse_clock"]
+test_file = "tests/test_router_memory.py"
+test = "upstream"
+os = "any"
+note = "On a coarse clock the cache threw out recently used entries."
+
+[[task]]
+id = "limen-certified-gate"
+split = "heldout"
+repo = "LIMEN"
+commit = "8d65b6dc5dde75b0fcb90e7d1dd58ba22492ae7c"
+fix = "8d65b6dc5dde75b0fcb90e7d1dd58ba22492ae7c"
+target = "limen/router/proposal.py"
+kind = "pytest"
+members = []
+cmd = ["{python}", "-m", "pytest", "-q", "-rA", "tests/test_router_proposal.py"]
+proves = ["tests/test_router_proposal.py::ProposalReplayTests::test_dump_to_cheapest_policy_is_rejected_due_to_high_fidelity_scenario", "tests/test_router_proposal.py::ProposalReplayTests::test_raising_threshold_past_a_sample_is_rejected_by_per_scenario_gate"]
+test_file = "tests/test_router_proposal.py"
+test = "upstream"
+os = "any"
+note = "A routing change that dropped a certified job to a cheaper tier was accepted because the totals improved."
+
+[[task]]
+id = "qallow-credential-key"
+split = "dev"
+repo = "Qallow"
+commit = "13908c27871ca9bb6dfaed0c2c48d77d4021636d"
+fix = "13908c27871ca9bb6dfaed0c2c48d77d4021636d"
+target = "src/mind/persist_lmdb.c"
+kind = "text"
+members = []
+cmd = ["make", "test"]
+proves = ["persist_lmdb: all tests passed"]
+test_file = "tests/test_persist_lmdb.c"
+test = "upstream"
+os = "unix"
+note = "Keys such as env/SECRET were accepted into the store."
+
+[[task]]
+id = "qallow-rem-snapshot"
+split = "heldout"
+repo = "Qallow"
+commit = "a88c1719205cf107fc547f574e5a918084629683"
+fix = "bfd7deb0eb35a63936bd32316eaba92f5a376f40"
+target = "core/qallow-veyn-bridge/src/lib.rs"
+kind = "cargo"
+members = []
+cmd = ["cargo", "test", "--locked", "-p", "qallow-veyn-bridge", "--lib"]
+proves = ["tests::triggers_on_rem_detected_value_one", "tests::triggers_on_veyn_rem_event_value_one"]
+test_file = ""
+test = "upstream"
+os = "any"
+note = "The new REM events did not trigger a snapshot."
