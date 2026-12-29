@@ -3,7 +3,9 @@
 //!   ductei-mcp-gate run <config.toml>
 //!       relay client<->server with scope + persistence + receipts
 //!   ductei-mcp-gate verify <ductei_dir> [--pubkey <file> | --fingerprint <hex> | --allow-unpinned]
-//!       recompute the receipt chain, signatures, key pin and log cross-checks
+//!       recompute the receipt chain, signatures, key pin and log cross-checks.
+//!       Exit 0 needs signed receipts and a matching anchor, unless
+//!       --allow-unsigned / --allow-unanchored; 1 = problems, 3 = intact but not fully proven
 //!   ductei-mcp-gate fingerprint <ductei_dir>
 //!       print the SHA-256 of the public key in the log dir (pin this somewhere else)
 //!
@@ -18,7 +20,7 @@ use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
-const USAGE: &str = "usage: ductei-mcp-gate run <config.toml>\n       ductei-mcp-gate verify <ductei_dir> [--pubkey <file> | --fingerprint <hex> | --allow-unpinned] [--anchor <seq>:<hash>] [--anchor-file <peer channel.jsonl>]\n       ductei-mcp-gate fingerprint <ductei_dir>";
+const USAGE: &str = "usage: ductei-mcp-gate run <config.toml>\n       ductei-mcp-gate verify <ductei_dir> [--pubkey <file> | --fingerprint <hex> | --allow-unpinned] [--anchor <seq>:<hash>] [--anchor-file <peer channel.jsonl>] [--allow-unanchored] [--allow-unsigned]\n       ductei-mcp-gate fingerprint <ductei_dir>";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -41,6 +43,7 @@ fn fingerprint(dir: &Path) -> i32 {
 
 fn verify(dir: &Path, flags: &[String]) -> i32 {
     let mut trust = VerifyTrust::default();
+    let (mut allow_unanchored, mut allow_unsigned, mut anchor_given) = (false, false, false);
     let mut i = 0;
     while i < flags.len() {
         match flags[i].as_str() {
@@ -50,13 +53,19 @@ fn verify(dir: &Path, flags: &[String]) -> i32 {
             }
             "--fingerprint" if i + 1 < flags.len() => { trust.fingerprint = Some(flags[i + 1].clone()); i += 2; }
             "--allow-unpinned" => { trust.allow_unpinned = true; i += 1; }
+            "--allow-unanchored" => { allow_unanchored = true; i += 1; }
+            "--allow-unsigned" => { allow_unsigned = true; i += 1; }
             "--anchor" if i + 1 < flags.len() => {
                 let Some((seq, head)) = flags[i + 1].split_once(':') else { eprintln!("--anchor wants <seq>:<hash>"); return 2; };
                 let Ok(seq) = seq.parse::<u64>() else { eprintln!("--anchor: bad seq"); return 2; };
+                anchor_given = true;
                 trust.pinned_head = Some((seq, head.to_string()));
                 i += 2;
             }
             "--anchor-file" if i + 1 < flags.len() => {
+                // Opening a missing log would create it and report "no anchors".
+                if !Path::new(&flags[i + 1]).is_file() { eprintln!("--anchor-file {}: not found", flags[i + 1]); return 2; }
+                anchor_given = true;
                 match anchors_in(Path::new(&flags[i + 1])) { Ok(a) => trust.anchors.extend(a), Err(e) => { eprintln!("--anchor-file: {e}"); return 2; } }
                 i += 2;
             }
@@ -67,7 +76,10 @@ fn verify(dir: &Path, flags: &[String]) -> i32 {
         Ok(rep) => {
             for w in &rep.warnings { eprintln!("note: {w}"); }
             if let Some(k) = &rep.kid { eprintln!("key: {k}"); }
-            if rep.ok() { eprintln!("ok: {} receipts, chain intact", rep.receipts); 0 }
+            // An anchor that was supplied but did not match is never waved through.
+            let gaps = rep.gaps(allow_unanchored && !anchor_given, allow_unsigned);
+            if rep.ok() && gaps.is_empty() { eprintln!("ok: {} receipts, chain intact", rep.receipts); 0 }
+            else if rep.ok() { eprintln!("INCOMPLETE: {} receipts, chain intact, not fully proven", rep.receipts); for g in gaps { eprintln!("  {g}"); } 3 }
             else { eprintln!("FAIL: {} receipts, {} problems", rep.receipts, rep.errors.len()); for e in rep.errors { eprintln!("  {e}"); } 1 }
         }
         Err(e) => { eprintln!("error: {e}"); 2 }

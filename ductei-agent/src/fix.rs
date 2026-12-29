@@ -50,24 +50,57 @@ pub fn defines_fn(src: &str, f: &str) -> bool {
     })
 }
 
+/// Length of the ``` run at the start of `s` (0 when it is shorter than a fence).
+fn fence_len(s: &str) -> usize {
+    let n = s.bytes().take_while(|b| *b == b'`').count();
+    if n >= 3 { n } else { 0 }
+}
+
 /// Pull the replacement file out of a model reply: the longest ```rust (or bare ```) fence,
 /// else a JSON {"say": "..."} body. None if nothing usable.
+///
+/// A block closes only on a fence at the start of a line, so a ``` inside a doc comment or a
+/// string cannot cut the file short. When the reply is ambiguous (a language-tagged fence inside
+/// an open block, or a last block that is cut off and longer than the others) there is no result.
 pub fn extract_file(reply: &str) -> Option<String> {
+    let is_rust = |tag: &str| tag.eq_ignore_ascii_case("rust") || tag.eq_ignore_ascii_case("rs");
     let mut best: Option<String> = None;
-    let mut rest = reply;
-    while let Some(i) = rest.find("```") {
-        let after = &rest[i + 3..];
-        let body_start = after.find('\n').map(|n| n + 1)?;
-        let lang = after[..body_start].trim();
-        let body = &after[body_start..];
-        let Some(close) = body.find("```") else { break };
-        if lang.is_empty() || lang.eq_ignore_ascii_case("rust") || lang.eq_ignore_ascii_case("rs") {
-            let code = body[..close].to_string();
-            if best.as_ref().is_none_or(|b| code.len() > b.len()) {
-                best = Some(code);
+    // (fence length, deepest indent that may close it, is it Rust, body so far)
+    let mut open: Option<(usize, usize, bool, String)> = None;
+    for line in reply.split_inclusive('\n') {
+        let text = line.trim_start();
+        let (indent, n) = (line.len() - text.len(), fence_len(text));
+        let after = &text[n..];
+        let tag = after.trim();
+        if let Some((len, max_indent, rust, body)) = &mut open {
+            if n < *len || indent > *max_indent {
+                body.push_str(line);
+                continue;
+            }
+            // "``` Fixed it." still closes; "```rust" and "```text" do not.
+            if !is_rust(tag) && !after.starts_with(|c: char| c.is_alphanumeric()) {
+                if *rust && best.as_ref().is_none_or(|b| body.len() > b.len()) {
+                    best = Some(std::mem::take(body));
+                }
+                open = None;
+                continue;
+            }
+            if !body.trim().is_empty() {
+                return None;
+            }
+            // Nothing in the block yet: the earlier "```rust" was only prose, start over here.
+        }
+        if n > 0 && !after.contains('`') {
+            open = Some((n, indent.max(3), tag.is_empty() || is_rust(tag), String::new()));
+        } else if let Some((before, tag)) = line.trim_end().rsplit_once("```") {
+            // Opened at the end of a sentence or list marker: "Here is the file: ```rust".
+            if is_rust(tag) || (tag.is_empty() && before.trim_end().ends_with(':')) {
+                open = Some((3, before.len().clamp(3, 8), true, String::new()));
             }
         }
-        rest = &body[close + 3..];
+    }
+    if open.is_some_and(|(_, _, rust, body)| rust && body.len() > best.as_ref().map_or(0, |b| b.len())) {
+        return None;
     }
     if best.is_none() {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(reply.trim()) {
@@ -302,6 +335,64 @@ failures:\n    b::c\n    budget::tests::sums\n";
         assert_eq!(extract_file(r#"{"say":"fn x() {}"}"#).unwrap(), "fn x() {}");
         assert!(extract_file("no code here").is_none());
         assert!(extract_file("```python\nprint(1)\n```").is_none());
+    }
+
+    /// Every repo source that contains a fence, wrapped as a model would send it, comes back whole.
+    #[test]
+    fn repo_files_with_fences_survive_extraction() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let (p, name) = (e.path(), e.file_name());
+                if p.is_dir() && name != "target" && name != ".git" {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".."), &mut files);
+        let mut checked = 0;
+        for f in files {
+            let mut src = std::fs::read_to_string(&f).unwrap();
+            if !src.contains("```") {
+                continue;
+            }
+            if !src.ends_with('\n') {
+                src.push('\n');
+            }
+            let reply = format!("Here is the file:\n```rust\n{src}```\nFixed the bug.");
+            assert!(extract_file(&reply).as_deref() == Some(src.as_str()), "{} was cut", f.display());
+            checked += 1;
+        }
+        assert!(checked > 0, "no repo file with a fence was found");
+    }
+
+    #[test]
+    fn only_a_line_start_fence_closes_a_block() {
+        let src = "/// ```\n/// a();\n/// ```\nfn a() { let _ = \"```\"; }\n";
+        assert_eq!(extract_file(&format!("```rust\n{src}```")).unwrap(), src);
+        // CRLF replies, and a block indented inside a list.
+        let crlf = src.replace('\n', "\r\n");
+        assert_eq!(extract_file(&format!("```rust\r\n{crlf}```\r\nok")).unwrap(), crlf);
+        assert_eq!(extract_file("1. fix:\n   ```rust\n   fn a() {}\n   ```\n").unwrap(), "   fn a() {}\n");
+        // A longer fence can carry a shorter one at line start.
+        let doc = "/*\n```\nx\n```\n*/\nfn a() {}\n";
+        assert_eq!(extract_file(&format!("````rust\n{doc}````\n")).unwrap(), doc);
+        // Fences named in prose do not open a block; one glued to the text before it does.
+        assert_eq!(extract_file("I kept the ``` marks and one ```rust code block:\n```rust\nfn a() {}\n```").unwrap(), "fn a() {}\n");
+        assert_eq!(extract_file("Here: ```rust\nfn a() {}\n```").unwrap(), "fn a() {}\n");
+        assert_eq!(extract_file("Here: ```\nfn a() {}\n```").unwrap(), "fn a() {}\n");
+        assert_eq!(extract_file("I will answer in ```rust\n```rust\nfn a() {}\n```").unwrap(), "fn a() {}\n");
+        assert_eq!(extract_file("- ```rust\n  fn a() {}\n  ```\n").unwrap(), "  fn a() {}\n");
+        // Text after the closing fence, with a second block behind it.
+        assert_eq!(extract_file("```rust\nfn a() {}\nfn b() {}\n``` Fixed:\n```rust\nfn a() {}\n```").unwrap(), "fn a() {}\nfn b() {}\n");
+        // Ambiguous replies are refused, never cut or merged.
+        assert!(extract_file("```rust\n/*!\n```rust\na();\n```\n*/\nfn a() {}\n```").is_none());
+        assert!(extract_file("```rust\nfn a() {}```\nFixed:\n```rust\nfn a() {}\n```").is_none());
+        assert!(extract_file("```rust\nfn a() {}\n```\nFull file:\n```rust\nfn a() {}\nfn b(").is_none());
+        // A reply cut off before its closing fence is not a file.
+        assert!(extract_file("```rust\nfn a() {}\n/// ```\nfn b(").is_none());
     }
 
     #[test]

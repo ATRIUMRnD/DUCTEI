@@ -75,8 +75,20 @@ On the first signed run the gate mints a keypair and prints its fingerprint
 .\target\release\ductei-mcp-gate.exe verify D:\dev\video-watch\ductei --fingerprint <sha256 hex>
 ```
 
-or `--pubkey <file>` with a copy of the `.pk` you keep elsewhere. Exit 0 and
-`ok: N receipts, chain intact`, or exit 1 with each problem listed. The
+or `--pubkey <file>` with a copy of the `.pk` you keep elsewhere. Exit codes:
+
+| Code | Meaning |
+|---|---|
+| 0 | `ok`: chain intact, every receipt signed, and an anchor matched |
+| 1 | `FAIL`: each problem is listed |
+| 2 | bad arguments or an unreadable log |
+| 3 | `INCOMPLETE`: chain intact, but there is no matching anchor or some receipts are unsigned |
+
+So the command above, with no anchor, exits 3. Pass an anchor (below), or accept
+the gap by name with `--allow-unanchored` / `--allow-unsigned`. Neither flag
+hides a problem that would exit 1 (an unsigned receipt under a pinned key is
+one), and `--allow-unanchored` does not excuse an anchor you passed that did not
+match. The
 verifier does not trust the `.pk` in the log dir (a writer there could re-key
 history); `--allow-unpinned` checks integrity and order only.
 
@@ -114,6 +126,26 @@ session. A server built to be gate-only refuses stdio unless the env nonce is
 present and hashes to the record. That stops a client configured straight at
 the server by mistake; it does not stop a deliberate same-user bypass.
 
+## Secrets in the logs
+
+Before a call, a refusal or a result is stored and hashed, the values of fields
+that usually hold a secret (`password`, `token`, `api_key`, `authorization` and
+the rest of `DEFAULT_REDACT`) become `"[redacted]"`. A name matches by its
+ending, ignoring case and punctuation, at any depth, in name/value pairs and in
+JSON stored as text. The server and the client
+still get the real values. In `[log]`:
+
+```toml
+redact = ["patient_id"]        # more names, on top of the defaults
+# redact_defaults = false      # drop the built-in names
+```
+
+The receipt hashes the redacted form, so `verify` works from the logs alone and
+the receipt does not prove what the hidden value was. Redaction goes by field
+name only: a secret inside other text (a shell command, a URL, prose) is still
+stored, and so are the `[server] args` in `sessions.jsonl`; pass secrets to the
+server some other way. Logs written before this change are not rewritten.
+
 ## Files in the log dir
 
 | File | What |
@@ -136,8 +168,8 @@ session bound reached, `-32003` stale delta, `-32004` persistence failed.
 
 - stdio transport only; newline-delimited JSON-RPC as the MCP spec defines it.
 - Only `tools/call` is gated. `tools/list` answers are filtered to the
-  allowlist (hidden names go to stderr). `initialize`, resources, prompts and
-  notifications pass through untouched.
+  allowlist (hidden names go to stderr). `initialize` and notifications pass
+  through untouched; a `notifications/*` message that carries an `id` is refused.
 - The session bound is a gate-side counter mirroring `ductei_core::SessionBudget`
   (which borrows the channel for its lifetime and cannot be shared across the
   two relay threads). Same semantics: once reached, closed for good.

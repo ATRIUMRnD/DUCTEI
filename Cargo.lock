@@ -506,6 +506,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ductei-bugset"
+version = "0.1.0"
+dependencies = [
+ "ductei-agent",
+ "serde",
+ "serde_json",
+ "sha2",
+ "toml",
+]
+
+[[package]]
 name = "ductei-core"
 version = "0.1.0"
 dependencies = [

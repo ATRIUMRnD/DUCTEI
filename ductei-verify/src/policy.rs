@@ -14,6 +14,9 @@ pub struct Policy {
     pub commands: Commands,
     pub gates: Gates,
     pub breaker: Breaker,
+    /// Run the build gates in a container. Without this section they run on this machine.
+    #[serde(default)]
+    pub container: Option<Container>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -51,6 +54,18 @@ pub struct Gates {
     pub jlens_min: Option<f64>,
     pub eval_min_delta: f64,
     pub extra: Vec<Vec<String>>,
+    /// Variable names a gate may see besides `runner::ENV_ALLOWLIST`. Host mode only.
+    #[serde(default)]
+    pub pass_env: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Container {
+    /// "docker", "podman" or a full path.
+    pub tool: String,
+    /// A local image with the toolchain and the dependencies in it. Never pulled.
+    pub image: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -108,6 +123,17 @@ impl Policy {
         }
         if self.gates.extra.iter().any(|a| a.is_empty()) {
             return Err("policy: an extra gate has an empty argv".into());
+        }
+        if self.gates.pass_env.iter().any(|n| n.is_empty() || n.contains(['=', '\0'])) {
+            return Err("policy: pass_env holds variable names only".into());
+        }
+        if let Some(c) = &self.container {
+            if c.tool.trim().is_empty() || c.image.trim().is_empty() || c.image.starts_with('-') {
+                return Err("policy: container needs a tool and an image".into());
+            }
+            if !self.gates.pass_env.is_empty() {
+                return Err("policy: pass_env has no effect in a container; set the variable in the image".into());
+            }
         }
         let l = &self.limits;
         if l.max_files == 0 || l.max_file_bytes == 0 || l.max_total_bytes == 0 {

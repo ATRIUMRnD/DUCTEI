@@ -19,8 +19,8 @@ pub mod toolcall;
 
 pub use checks::{adapter_gate, parse_test_counts, static_checks};
 pub use ledger::{sha256_hex, Ledger, Receipt};
-pub use policy::Policy;
-pub use runner::{RunOut, Runner, SystemRunner};
+pub use policy::{Container, Policy};
+pub use runner::{ContainerRunner, RunOut, Runner, SystemRunner};
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -395,6 +395,11 @@ mod tests {
         assert!(Policy::from_toml(&no_c).is_err());
         let typo = format!("{base}\n[typo]\nx = 1\n");
         assert!(Policy::from_toml(&typo).is_err());
+        let with = |c: &str| Policy::from_toml(&format!("{base}\n[container]\n{c}\n"));
+        assert!(with("tool = \"docker\"\nimage = \"img\"").unwrap().container.is_some());
+        for bad in ["tool = \"docker\"", "tool = \"docker\"\nimage = \"\"", "tool = \"docker\"\nimage = \"--privileged\"", "tool = \"docker\"\nimage = \"i\"\nnetwork = true"] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 #[path = "../gitdiff.rs"]
 mod gitdiff;
 
-use ductei_verify::{adapter_gate, sha256_hex, verify, Candidate, Ledger, Policy, Source, SystemRunner};
+use ductei_verify::{adapter_gate, sha256_hex, verify, Candidate, ContainerRunner, Ledger, Policy, Runner, Source, SystemRunner};
 use gitdiff::candidate_from_git;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -53,7 +53,11 @@ fn now() -> u64 {
 fn decide(policy: &Policy, cand: &Candidate, raw: &[u8]) -> Result<ExitCode, String> {
     let mut ledger = Ledger::open(&policy.ledger)?;
     let t = now();
-    let v = verify(policy, cand, &ledger.history(&cand.task_id, t), &mut SystemRunner);
+    let mut runner: Box<dyn Runner> = match &policy.container {
+        Some(c) => Box::new(ContainerRunner::new(c.clone())),
+        None => Box::new(SystemRunner { pass_env: policy.gates.pass_env.clone() }),
+    };
+    let v = verify(policy, cand, &ledger.history(&cand.task_id, t), runner.as_mut());
     ledger.append(&v, &sha256_hex(raw), t)?;
     println!("{}", serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?);
     Ok(if v.accepted { ExitCode::SUCCESS } else { ExitCode::from(1) })

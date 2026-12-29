@@ -144,6 +144,13 @@ pub struct LogCfg {
     /// `sync_every` = 1.
     #[serde(default)]
     pub sync_background: bool,
+    /// Extra field names whose values are replaced with "[redacted]" before a
+    /// call or result is stored and hashed. Matched like `DEFAULT_REDACT`.
+    #[serde(default)]
+    pub redact: Vec<String>,
+    /// Also redact the names in `DEFAULT_REDACT`.
+    #[serde(default = "yes")]
+    pub redact_defaults: bool,
 }
 fn yes() -> bool { true }
 fn one() -> u64 { 1 }
@@ -219,7 +226,58 @@ impl Config {
 }
 
 impl Default for LogCfg {
-    fn default() -> Self { Self { dir: None, restrict_acl: true, sync_every: 1, sync_max_ms: 0, sync_background: false } }
+    fn default() -> Self { Self { dir: None, restrict_acl: true, sync_every: 1, sync_max_ms: 0, sync_background: false, redact: vec![], redact_defaults: true } }
+}
+
+// ---------------------------------------------------------------- redaction
+
+/// Field names that usually hold a secret. A field matches when its name ends
+/// with one of these, ignoring case and punctuation: "token" covers
+/// `GITHUB_TOKEN` and `access-token` but not `max_tokens`.
+pub const DEFAULT_REDACT: &[&str] = &[
+    "password", "passwords", "password_confirmation", "passwd", "passphrase", "passcode", "otp",
+    "secret", "secrets", "secret_value", "secret_string", "secret_key", "token", "jwt", "bearer",
+    "api_key", "api_keys", "access_key", "private_key", "signing_key", "encryption_key",
+    "authorization", "auth", "credential", "credentials", "cookie", "cookies",
+];
+
+fn field_name(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+impl LogCfg {
+    /// The normalized names in force, sorted.
+    pub fn redact_fields(&self) -> Vec<String> {
+        let defaults = DEFAULT_REDACT.iter().filter(|_| self.redact_defaults).copied();
+        let mut v: Vec<String> = defaults.chain(self.redact.iter().map(String::as_str)).map(field_name).filter(|f| !f.is_empty()).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+}
+
+/// Replace the value of every matching field, at any depth, including
+/// `{"name": "Authorization", "value": ...}` pairs and JSON kept as text (MCP
+/// results often repeat their structured content that way). It goes by field
+/// name only: a secret inside other text (a shell command, a URL) is not found.
+fn redact(v: &mut serde_json::Value, fields: &[String]) {
+    let hit = |name: &str| { let n = field_name(name); fields.iter().any(|f| n.ends_with(f.as_str())) };
+    match v {
+        serde_json::Value::Object(m) => {
+            let pair = m.iter().any(|(k, n)| matches!(field_name(k).as_str(), "name" | "key" | "header") && n.as_str().is_some_and(hit));
+            for (k, val) in m.iter_mut() {
+                if hit(k) || (pair && matches!(field_name(k).as_str(), "value" | "values")) { *val = "[redacted]".into(); } else { redact(val, fields); }
+            }
+        }
+        serde_json::Value::Array(a) => a.iter_mut().for_each(|x| redact(x, fields)),
+        serde_json::Value::String(t) if t.trim_start().starts_with(['{', '[']) => {
+            let Ok(before) = serde_json::from_str::<serde_json::Value>(t) else { return };
+            let mut after = before.clone();
+            redact(&mut after, fields);
+            if after != before { *t = after.to_string(); }
+        }
+        _ => {}
+    }
 }
 
 pub fn scope_for(server: &str, tool: &str) -> String {
@@ -669,10 +727,22 @@ pub struct VerifyReport {
     pub warnings: Vec<String>,
     /// Fingerprint of the key the receipts were checked against, if any.
     pub kid: Option<String>,
+    /// Receipts with scheme "none".
+    pub unsigned: u64,
+    /// A trusted anchor was found in the file.
+    pub anchored: bool,
 }
 
 impl VerifyReport {
     pub fn ok(&self) -> bool { self.errors.is_empty() }
+
+    /// What an intact chain still does not prove, minus what the caller accepts.
+    pub fn gaps(&self, allow_unanchored: bool, allow_unsigned: bool) -> Vec<String> {
+        let mut v = Vec::new();
+        if !self.anchored && !allow_unanchored { v.push("no anchor matched, so a cut-off tail cannot be ruled out: pass --anchor or --anchor-file (or --allow-unanchored)".into()); }
+        if self.unsigned > 0 && !allow_unsigned { v.push(format!("{} unsigned receipt(s), so anyone who can write the log could have made them: turn on signing (or pass --allow-unsigned)", self.unsigned)); }
+        v
+    }
 }
 
 fn blob_hashes(path: &Path, flags: u16) -> HashSet<String> {
@@ -714,7 +784,7 @@ pub fn verify_receipts(dir: &Path, trust: &VerifyTrust) -> Result<VerifyReport, 
     let at = |m: &HashMap<u64, Vec<String>>, l: u64, h: &str| m.get(&l).is_some_and(|v| v.iter().any(|x| x == h));
     let denied = blob_hashes(&dir.join("denied.jsonl"), 0);
     let sessions = blob_hashes(&dir.join("sessions.jsonl"), 0);
-    verify_chain(dir, trust, |r, rep| {
+    let mut rep = verify_chain(dir, trust, |r, rep| {
         let s = r.body.seq;
         if s >= snapshot { return; }
         match r.body.verdict.as_str() {
@@ -730,7 +800,12 @@ pub fn verify_receipts(dir: &Path, trust: &VerifyTrust) -> Result<VerifyReport, 
             }
             v => rep.errors.push(format!("seq {s}: unknown verdict {v}")),
         }
-    })
+    })?;
+    // The gate writes a session receipt before it accepts any call.
+    if rep.receipts == 0 && !calls.is_empty() {
+        rep.errors.push(format!("receipts.jsonl is empty but channel.jsonl holds {} call(s)", calls.len()));
+    }
+    Ok(rep)
 }
 
 /// Chain, signatures, key pin and anchors for any receipts.jsonl written by
@@ -788,6 +863,7 @@ pub fn verify_chain(dir: &Path, trust: &VerifyTrust, mut check: impl FnMut(&Rece
                 _ => rep.errors.push(format!("seq {s}: signed with {} but no matching public key / sig", r.scheme)),
             }
         } else {
+            rep.unsigned += 1;
             if !r.body.kid.is_empty() { rep.errors.push(format!("seq {s}: unsigned receipt carries kid")); }
             let pinned = trust.fingerprint.is_some() || (trust.pubkey.is_some() && !trust.allow_unpinned);
             if pinned && !trust.unsigned_through.is_some_and(|t| s <= t) {
@@ -817,7 +893,10 @@ pub fn verify_chain(dir: &Path, trust: &VerifyTrust, mut check: impl FnMut(&Rece
     if let Some((s, h)) = &trust.pinned_head { valid.push((*s, h.to_lowercase())); }
     if let Some((seq, head)) = valid.iter().max_by_key(|(s, _)| *s) {
         match hashes.get(seq) {
-            Some(h) if h == head => rep.warnings.push(format!("anchor seq {seq} matches; receipts after it ({}) are not covered by an anchor", rep.receipts.saturating_sub(seq + 1))),
+            Some(h) if h == head => {
+                rep.anchored = true;
+                rep.warnings.push(format!("anchor seq {seq} matches; receipts after it ({}) are not covered by an anchor", rep.receipts.saturating_sub(seq + 1)));
+            }
             Some(_) => rep.errors.push(format!("seq {seq}: hash differs from anchor (history rewritten)")),
             None => rep.errors.push(format!("TRUNCATED: anchor proves receipt seq {seq} existed (head {}), file ends at seq {}", head.get(..16).unwrap_or(head), expect_seq.saturating_sub(1))),
         }
@@ -1102,6 +1181,8 @@ pub struct Gate {
     /// Shadow tool-call rules (None = off) and the file findings are appended to.
     pub shadow: Option<ductei_verify::toolcall::CallRules>,
     pub shadow_log: PathBuf,
+    /// Field names whose values never reach a log. See `LogCfg::redact`.
+    pub redact: Vec<String>,
     /// Held for the gate's lifetime; the OS drops it if the process dies.
     _lock: File,
 }
@@ -1195,8 +1276,18 @@ impl Gate {
             anchor_tx: None,
             shadow: cfg.shadow.enabled.then(|| ductei_verify::toolcall::CallRules { declared_tools: vec![], allowed_hosts: cfg.shadow.allowed_hosts.clone(), protected: cfg.shadow.protected.clone() }),
             shadow_log: dir.join("shadow.jsonl"),
+            redact: cfg.log.redact_fields(),
             _lock: lock,
         })
+    }
+
+    /// The bytes that are stored and hashed: the value with secrets redacted.
+    /// Hashing the redacted form keeps receipts checkable against the logs, and
+    /// means the receipt does not commit to the hidden value.
+    fn log_blob(&self, v: &serde_json::Value) -> Vec<u8> {
+        let mut v = v.clone();
+        redact(&mut v, &self.redact);
+        serde_json::to_vec(&v).unwrap_or_default()
     }
 
     fn next_lamport(&mut self) -> u64 { let l = self.lamport; self.lamport += 1; l }
@@ -1261,7 +1352,7 @@ impl Gate {
     /// Deny a non-tool method from either side (`kind` = "method" for the
     /// client, "server" for server-initiated requests).
     fn deny_method(&mut self, msg: &serde_json::Value, kind: &str, method: &str) -> Decision {
-        let blob = serde_json::to_vec(msg).unwrap_or_default();
+        let blob = self.log_blob(msg);
         let key = format!("mcp/{}/{kind}/{method}", self.server);
         let scope = format!("mcp:{}:{kind}:{method}", self.server);
         let lamport = self.next_lamport();
@@ -1292,7 +1383,10 @@ impl Gate {
             return if is_response { Decision::Forward(msg.to_string()) }
                    else { Decision::Reply(rpc_error(serde_json::Value::Null, -32600, "ductei: invalid request")) };
         };
-        if method.starts_with("notifications/") { return Decision::Forward(msg.to_string()); }
+        if method.starts_with("notifications/") {
+            // A notification has no id. One that carries it is a request in disguise.
+            return if msg.get("id").is_some() { self.deny_method(&msg, "method", &method) } else { Decision::Forward(msg.to_string()) };
+        }
         match method.as_str() {
             "tools/call" => self.gate_call(msg),
             "tools/list" => {
@@ -1336,7 +1430,7 @@ impl Gate {
         let scope = scope_for(&self.server, &tool);
         let key = format!("mcp/{}/{}/{}", self.server, tool, id_str.trim_matches('"'));
         let params = msg.get("params").cloned().unwrap_or(serde_json::Value::Null);
-        let blob = serde_json::to_vec(&params).unwrap_or_default();
+        let blob = self.log_blob(&params);
         let call_sha256 = sha256_hex(&blob);
         let lamport_call = self.next_lamport();
         let env = scoped(&key, &[&scope], self.node, lamport_call, &blob);
@@ -1375,7 +1469,8 @@ impl Gate {
             return Ok(Decision::Drop);
         }
         if let Some(method) = msg.get("method").and_then(|m| m.as_str()).map(String::from) {
-            if method.starts_with("notifications/") || self.allow_server_methods.contains(&method) {
+            let notification = method.starts_with("notifications/");
+            if (notification && msg.get("id").is_none()) || (!notification && self.allow_server_methods.contains(&method)) {
                 return Ok(Decision::Forward(msg.to_string()));
             }
             return Ok(self.deny_method(&msg, "server", &method));
@@ -1395,7 +1490,7 @@ impl Gate {
 
         let Some(p) = self.pending.remove(&id_str) else { return Ok(Decision::Forward(msg.to_string())) };
         let body = msg.get("result").or_else(|| msg.get("error")).cloned().unwrap_or(serde_json::Value::Null);
-        let blob = serde_json::to_vec(&body).unwrap_or_default();
+        let blob = self.log_blob(&body);
         let lamport_result = self.next_lamport();
         let mut env = scoped(&p.key, &[&p.scope], self.node, lamport_result, &blob);
         env.flags = 1; // response
@@ -1426,6 +1521,7 @@ pub fn policy_json(cfg: &Config) -> String {
         "scheme": cfg.sign.scheme.as_str(),
         "pubkey_fingerprint": cfg.sign.pubkey_fingerprint,
         "anchor_peers": sorted(&cfg.anchor.peers),
+        "redact": cfg.log.redact_fields(),
     }).to_string()
 }
 
@@ -1687,6 +1783,60 @@ mod tests {
         let mut g = Gate::open(&cfg(&[], 10), &d).unwrap();
         assert!(matches!(g.on_client_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#), Decision::Forward(_)));
         assert!(matches!(g.on_client_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#), Decision::Forward(_)));
+    }
+
+    #[test]
+    fn a_notification_with_an_id_never_reaches_the_other_side() {
+        let d = tmp();
+        let mut g = Gate::open(&cfg(&["echo"], 10), &d).unwrap();
+        let smuggled = r#"{"jsonrpc":"2.0","id":7,"method":"notifications/tools/call","params":{"name":"rm_rf"}}"#;
+        assert_eq!(reply_code(g.on_client_line(smuggled)), -32001);
+        assert_eq!(g.on_client_line(&smuggled.replace("7", "null")), Decision::Drop, "a null id is still an id");
+        assert!(matches!(g.on_server_line(smuggled).unwrap(), Decision::Reply(_)));
+        // Real notifications carry no id and still pass.
+        let real = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#;
+        assert!(matches!(g.on_client_line(real), Decision::Forward(_)));
+        assert!(matches!(g.on_server_line(real).unwrap(), Decision::Forward(_)));
+        let rep = verify_receipts(&d, &unpinned()).unwrap();
+        assert!(rep.ok() && rep.receipts == 3, "{:?}", rep.errors);
+    }
+
+    /// Everything in the logs that could hold a stored argument, decoded.
+    fn stored(d: &Path) -> String {
+        let mut out = String::new();
+        for f in ["channel.jsonl", "denied.jsonl", "rejected.jsonl"] {
+            for e in LogStore::open(d.join(f)).unwrap().replay(0).unwrap().0 { out.push_str(&String::from_utf8_lossy(&e.blob)); }
+        }
+        out
+    }
+
+    #[test]
+    fn secrets_are_redacted_in_the_logs_but_not_on_the_wire() {
+        let d = tmp();
+        let mut c = cfg(&["echo"], 10);
+        c.log.redact = vec!["Patient-ID".into()];
+        let mut g = Gate::open(&c, &d).unwrap();
+        let args = r#"{"path":"/tmp/x","max_tokens":5,"api_key":"FAKE1","env":{"GITHUB_TOKEN":"FAKE2"},"list":[{"clientSecret":{"a":"FAKE3"}}],"headers":[{"name":"Authorization","value":"FAKE4"}],"patient_id":"FAKE5","vars":[{"Name":"DB_PASSWORD","Value":"FAKE7"}]}"#;
+        let line = |id: u32, tool: &str| format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{tool}","arguments":{args}}}}}"#);
+        let Decision::Forward(out) = g.on_client_line(&line(1, "echo")) else { panic!("not forwarded") };
+        for i in 1..=5 { assert!(out.contains(&format!("FAKE{i}")), "the server gets the real value"); }
+        let Decision::Forward(out) = g.on_server_line(r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"access_token\":\"FAKE8\"}"}],"structuredContent":{"token":"FAKE6"}}}"#).unwrap() else { panic!("no result") };
+        assert!(out.contains("FAKE6") && out.contains("FAKE8"));
+        assert!(matches!(g.on_client_line(&line(2, "secret")), Decision::Reply(_)));
+        assert!(matches!(g.on_client_line(&line(3, "echo").replace("tools/call", "tools/evil")), Decision::Reply(_)));
+        let log = stored(&d);
+        assert!(!log.contains("FAKE"), "{log}");
+        assert!(log.contains("[redacted]") && log.contains("/tmp/x") && log.contains(r#""max_tokens":5"#), "{log}");
+        let rep = verify_receipts(&d, &unpinned()).unwrap();
+        assert!(rep.ok() && rep.receipts == 3, "{:?}", rep.errors);
+    }
+
+    #[test]
+    fn redaction_defaults_are_on_and_can_be_turned_off() {
+        let c: LogCfg = toml::from_str("").unwrap();
+        assert!(c.redact_defaults && c.redact.is_empty());
+        let c: LogCfg = toml::from_str("redact_defaults = false").unwrap();
+        assert!(c.redact_fields().is_empty());
     }
 
     #[test]
@@ -2147,7 +2297,7 @@ mod tests {
             let gate_root = d.join("anchor-state");
             fs::create_dir_all(&gate_root).unwrap();
             let gate_kp = load_or_generate_identity(&gate_root).unwrap();
-            let (addr, server_pub, h) = serve_one(&d.join("peer"), &gate_kp.public_bytes());
+            let (addr, server_pub, h) = serve_one(&d.join("peer"), gate_kp.public_bytes());
             pin_key(&gate_root, PinRole::Server, &addr, &server_pub, false).unwrap();
             let ack = push_envelope_qfltl(&gate_root, &addr, &env, std::time::Duration::from_secs(5), &d.join("outbox.jsonl"), false).unwrap();
             assert_eq!(ack, 1);
@@ -2173,7 +2323,7 @@ mod tests {
             let gate_root = d.join("anchor-state");
             fs::create_dir_all(&gate_root).unwrap();
             let gate_kp = load_or_generate_identity(&gate_root).unwrap();
-            let (addr, _server_pub, h) = serve_one(&d.join("peer"), &gate_kp.public_bytes());
+            let (addr, _server_pub, h) = serve_one(&d.join("peer"), gate_kp.public_bytes());
             let other_root = d.join("other");
             fs::create_dir_all(&other_root).unwrap();
             let impostor = load_or_generate_identity(&other_root).unwrap().public_bytes().to_vec();

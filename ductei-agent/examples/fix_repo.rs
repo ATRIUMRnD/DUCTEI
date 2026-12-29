@@ -45,6 +45,27 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(1800);
 const MAX_SRC: usize = 30_000;
 const MAX_REPOS: usize = 8;
 
+/// A path or value from env `key`, else the built-in default. Night runs (swarm night) point the brain chain,
+/// task queue and task log at their own files this way; the hourly sweep sets none of these.
+fn env_or(key: &str, default: &str) -> String {
+    std::env::var(key).ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| default.into())
+}
+
+/// Seconds per brain call: FIX_REPO_TIMEOUT_S when it is 60..=7200, else 900. A slow local brain
+/// (DeepSeek streaming from SSD at a few tokens a second) needs far more than the default.
+fn parse_timeout(v: Option<&str>) -> u64 {
+    v.and_then(|s| s.trim().parse::<u64>().ok()).filter(|s| (60..=7200).contains(s)).unwrap_or(900)
+}
+
+fn brain_timeout() -> u64 {
+    parse_timeout(std::env::var("FIX_REPO_TIMEOUT_S").ok().as_deref())
+}
+
+fn read_brains() -> Result<String, String> {
+    let b = env_or("FIX_REPO_BRAINS", BRAINS);
+    std::fs::read_to_string(&b).map_err(|e| format!("{b}: {e}"))
+}
+
 struct Repo {
     name: String,
     path: String,
@@ -253,10 +274,10 @@ fn propose(repo: &Repo, wt: &str) -> Result<String, String> {
     let rel = file.strip_prefix(wt).map(|p| p.display().to_string()).unwrap_or_else(|_| file.display().to_string());
     let failure = failure_text(&out, &test, 4000);
     prep_brains();
-    let specs = parse_specs(&std::fs::read_to_string(BRAINS).map_err(|e| format!("{BRAINS}: {e}"))?)?;
+    let specs = parse_specs(&read_brains()?)?;
     let charter = "You are the ATRIUM fix agent. You propose one small, correct Rust fix. A strict verifier rejects \
                    anything that fails cargo check, clippy -D warnings or cargo test.";
-    let mut chain = build_chain(&specs, charter, &[], 900);
+    let mut chain = build_chain(&specs, charter, &[], brain_timeout());
     let ask = prompt(&test, &failure, &rel, &old).replace("the owner's brain repo", &format!("the owner's {} repo", repo.name));
     let reply = match chain.complete(&[Entry::User { text: ask }])? {
         ModelOut::Text(t) => t,
@@ -303,11 +324,11 @@ fn write_patch(repo: &Repo, wt: &str, label: &str, task: &str, msg: &str, what: 
 
 /// Green repo: take the next queued task for it, if any.
 fn queued_task(repo: &Repo, wt: &str) -> Result<String, String> {
-    let Ok(qtext) = std::fs::read_to_string(TASKS) else {
+    let Ok(qtext) = std::fs::read_to_string(env_or("FIX_REPO_TASKS", TASKS)) else {
         return Ok("all tests pass at HEAD, no task queue".into());
     };
     let tasks = parse_tasks(&qtext).map_err(|e| format!("task queue: {e}"))?;
-    let log = std::fs::read_to_string(TASK_LOG).unwrap_or_default();
+    let log = std::fs::read_to_string(env_or("FIX_REPO_TASK_LOG", TASK_LOG)).unwrap_or_default();
     let Some(task) = next_task(&tasks, &log, &repo.name) else {
         return Ok("all tests pass at HEAD, no open tasks".into());
     };
@@ -325,7 +346,7 @@ fn queued_task(repo: &Repo, wt: &str) -> Result<String, String> {
 
 fn log_task(id: &str, ev: &str) {
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(TASK_LOG) {
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(env_or("FIX_REPO_TASK_LOG", TASK_LOG)) {
         let _ = f.write_all(format!("{id}|{ev}\n").as_bytes());
     }
 }
@@ -337,10 +358,10 @@ fn attempt_task(repo: &Repo, wt: &str, task: &Task) -> Result<String, String> {
         return Err(format!("{} is {} bytes, too big to send whole", task.file, old.len()));
     }
     prep_brains();
-    let specs = parse_specs(&std::fs::read_to_string(BRAINS).map_err(|e| format!("{BRAINS}: {e}"))?)?;
+    let specs = parse_specs(&read_brains()?)?;
     let charter = "You are the ATRIUM build agent. You make one small, correct Rust change with a test. A strict verifier \
                    rejects anything that fails cargo check, clippy -D warnings or cargo test.";
-    let mut chain = build_chain(&specs, charter, &[], 900);
+    let mut chain = build_chain(&specs, charter, &[], brain_timeout());
     let ask = task_prompt(&task.instruction, &task.file, &old, &repo.name);
     let reply = match chain.complete(&[Entry::User { text: ask }])? {
         ModelOut::Text(t) => t,
@@ -446,6 +467,16 @@ mod tests {
         let t = task_id("ductei", &"x".repeat(200));
         assert!(t.len() <= 64 && t.starts_with("ductei-"));
         assert!(t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+    }
+
+    #[test]
+    fn brain_timeout_is_bounded() {
+        assert_eq!(parse_timeout(None), 900);
+        assert_eq!(parse_timeout(Some("3600")), 3600);
+        assert_eq!(parse_timeout(Some(" 60 ")), 60);
+        for bad in ["59", "7201", "abc", "", "-5"] {
+            assert_eq!(parse_timeout(Some(bad)), 900, "{bad}");
+        }
     }
 
     #[test]
