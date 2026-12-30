@@ -1,11 +1,11 @@
 # Agent claims (read before editing this checkout)
 
 One session per file at a time. Add a line when you start, remove it when you stop.
-Uncommitted work only; nothing here is pushed without Xing's go-ahead.
+Uncommitted work only; nothing here is pushed without the owner's go-ahead.
 
 | Session | Machine / checkout | Files owned | Since (UTC) | Doing |
 |---|---|---|---|---|
-| qsw-inspect | example-pc D:\ATRIUM\DUCTEI (branch timeline) | qsw-inspect/** (new crate), root Cargo.toml members line, ci.yml conformance step (failure-only decode) | 2026-10-26 | DONE (uncommitted): QSW field-level decode/diff tool, 8 tests, workspace green; awaiting Xing's go-ahead to commit |
+| qsw-inspect | example-pc D:\ATRIUM\DUCTEI (branch timeline) | qsw-inspect/** (new crate), root Cargo.toml members line, ci.yml conformance step (failure-only decode) | 2026-10-26 | DONE (uncommitted): QSW field-level decode/diff tool, 8 tests, workspace green; awaiting the owner's go-ahead to commit |
 | mcp-gate-lockdown | example-laptop C:\Users\there\ATRIUM\DUCTEI (branch feat/mcp-gate-net-timeouts, on top of ba38c52) | ductei-mcp/** only | 2026-10-26 03:00 | IN PROGRESS: review + fixes. Batch/duplicate-key/non-JSON bypass, deny-by-default for non-tool methods and server-initiated requests, duplicate in-flight ids, refuse broken chain on open, single-instance lock, lamport resume across all logs, signed session/policy receipt, log-dir ACL, tailnet-only anchor peers. |
 | optimize-pass (claude.ai, example-pc) | example-pc D:\ATRIUM\DUCTEI (branch timeline) | scripts/smoke_e2e.py (allowed set +"note"), ductei-core/src/transport.rs (unused mut) | 2026-10-26 22:25 | DONE (uncommitted). Nightly smoke failed 03:32 because limend adds an optional "note" when a job misses its fidelity target (CPU path); fixed the allowed set, rerun 18:30 ALL PASS. core/qallow/limen/veyn tests green. Did not touch ductei-mcp/. |
 
