@@ -1,4 +1,4 @@
-//! Fix proposals: turn one failing test into a verified patch for Xing to review.
+//! Fix proposals: turn one failing test into a verified patch for the owner to review.
 //!
 //! The pieces here are pure (no processes, no network) so they are unit tested.
 //! The driver is `examples/fix_brain.rs`: it works in a scratch git worktree,
@@ -99,7 +99,7 @@ pub fn precheck(old: &str, new: &str, test: &str) -> Result<(), String> {
 /// The one request sent to the model.
 pub fn prompt(test: &str, failure: &str, rel_path: &str, src: &str) -> String {
     format!(
-        "A Rust test is failing in Xing's brain repo.\n\
+        "A Rust test is failing in the owner's brain repo.\n\
          Failing test: {test}\n\nFailure output:\n{failure}\n\n\
          File {rel_path} (contains the test):\n```rust\n{src}```\n\n\
          Fix the bug with the smallest change. Fix the code under test, not the test, unless the test itself is \
@@ -117,9 +117,9 @@ pub fn stem(test: &str) -> String {
 // ---------------------------------------------------------------- task queue
 //
 // When a repo's tests are all green, the fix agent takes queued build tasks instead.
-// Queue file (Xing edits it): one task per line, `id|repo|file|instruction`, `#` comments.
+// Queue file (the owner edits it): one task per line, `id|repo|file|instruction`, `#` comments.
 // State log (append only, shared with the Telegram bot): `id|event`, event is one of
-// `pending` (patch sent), `fail` (attempt rejected), `done` (approved), `rejected` (Xing said no).
+// `pending` (patch sent), `fail` (attempt rejected), `done` (approved), `rejected` (the owner said no).
 // A task's status is its last event; after MAX_TASK_FAILS fails it is given up.
 
 pub const MAX_TASK_FAILS: usize = 3;
@@ -190,7 +190,7 @@ pub fn next_task<'a>(tasks: &'a [Task], log: &str, repo: &str) -> Option<&'a Tas
 /// The request for one queued task.
 pub fn task_prompt(instruction: &str, rel_path: &str, src: &str, repo: &str) -> String {
     format!(
-        "Task in Xing's {repo} repo: {instruction}\n\n\
+        "Task in the owner's {repo} repo: {instruction}\n\n\
          File {rel_path}:\n```rust\n{src}```\n\n\
          Make the smallest change that does the task, and add or update one #[test] that proves it. \
          Keep every existing test. Do not add #[allow(..)], #[ignore], unsafe, todo!() or new process spawning. \

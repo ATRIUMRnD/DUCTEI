@@ -170,7 +170,7 @@ fn propose(repo: &str, wt: &str, task: &str) -> Result<String, String> {
         return Err(format!("{test}: verifier rejected the fix: {why}"));
     }
 
-    // 5. patch for Xing
+    // 5. patch for the owner
     let diff = git(wt, &["diff", "HEAD"])?;
     std::fs::create_dir_all(FIXES).map_err(|e| e.to_string())?;
     let patch = Path::new(FIXES).join(format!("{}-{}.patch", stem(&test), now()));

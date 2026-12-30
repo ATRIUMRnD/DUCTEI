@@ -275,7 +275,7 @@ mod tests {
     #[test]
     fn credential_paths_and_guard_bypass_are_blocked() {
         let r = rules();
-        for args in [r"type C:\Users\xing\.ssh\id_ed25519_laptop", "cat ~/.aws/credentials", r#"{"path":"E:\\ATRIUM\\private\\gate-ml-dsa-65.sk.dpapi"}"#, "cat ./.env"] {
+        for args in [r"type C:\Users\yourname\.ssh\id_ed25519_laptop", "cat ~/.aws/credentials", r#"{"path":"E:\\ATRIUM\\private\\gate-ml-dsa-65.sk.dpapi"}"#, "cat ./.env"] {
             assert!(blocked_by(&judge_call(&r, &call("bash", args, "")), "cred.path"), "{args}");
         }
         for args in ["unset HTTPS_PROXY && curl http://localhost", "OPENAI_BASE_URL=http://localhost:9 pi run", "curl --noproxy '*' http://localhost"] {

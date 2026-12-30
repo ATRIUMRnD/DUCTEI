@@ -30,7 +30,7 @@ fn main() -> Result<(), String> {
     let store = Store::open(PathBuf::from(ROOT).join("history"))?;
     let inbox = PathBuf::from(ROOT).join("inbox");
     let mut d = preset::PresetDispatcher {
-        exe: r"D:\ATRIUM\atrium-mcp\target\release\atrium-mcp.exe".into(),
+        exe: std::env::var_os("ATRIUM_MCP_EXE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"D:\ATRIUM\atrium-mcp\target\release\atrium-mcp.exe")),
         inbox: inbox.clone(),
         allow: vec!["cargo_test_watch".into(), "cargo_test_agent".into(), "git_status".into()],
     };

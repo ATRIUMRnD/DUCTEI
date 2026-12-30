@@ -42,7 +42,7 @@ pub struct FleetCfg {
     #[serde(default)]
     pub mcp_audit: Option<PathBuf>,
     /// ductei-agent's outbox (one JSON or text line per report). The bot
-    /// forwards the lines that need Xing (see `agent_needs_xing`); the rest
+    /// forwards the lines that need the owner (see `agent_needs_owner`); the rest
     /// stay in the outbox and the fleet chain.
     #[serde(default)]
     pub agent_outbox: Option<PathBuf>,
@@ -496,10 +496,10 @@ impl Pager {
     }
 }
 
-/// Agent reports that need Xing: a verified patch waiting for /approve, or a
+/// Agent reports that need the owner: a verified patch waiting for /approve, or a
 /// line the agent marks as an emergency. Routine sweep reports stay in the
 /// outbox and on the fleet chain.
-pub fn agent_needs_xing(line: &str) -> bool {
+pub fn agent_needs_owner(line: &str) -> bool {
     line.contains("/approve") || line.to_ascii_uppercase().contains("EMERGENCY")
 }
 
@@ -907,7 +907,7 @@ impl Fleet {
         let _ = fs::create_dir_all(&self.dir);
         let offp = self.dir.join("bot-offset");
         let mut offset: i64 = fs::read_to_string(&offp).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
-        // Full list for the "/" popup, both globally and pinned to Xing's chat
+        // Full list for the "/" popup, both globally and pinned to the owner's chat
         // (a chat-scoped list wins over any stale default one).
         let cmds = commands_json();
         for scope in [r#"{"type":"default"}"#.to_string(), format!(r#"{{"type":"chat","chat_id":{chat}}}"#)] {
@@ -950,8 +950,8 @@ impl Fleet {
                     self.record("alert: mcp unauthorized", false, &msg);
                 }
             }
-            // Agent reports (charter goal 0: keep Xing in the loop). Every line
-            // goes on the fleet chain; only the ones that need Xing (a patch to
+            // Agent reports (charter goal 0: keep the owner in the loop). Every line
+            // goes on the fleet chain; only the ones that need the owner (a patch to
             // approve, an emergency) go to the phone, whole, never cut.
             if let Some(o) = &self.fc.agent_outbox {
                 let lines = tail_new_full(o, &self.dir.join("agent-outbox-cursor"));
@@ -959,7 +959,7 @@ impl Fleet {
                     let mut all = String::from("ATRIUM agent\n");
                     for l in &lines { all += l; all.push('\n'); }
                     self.record("agent report", true, &all);
-                    let urgent: Vec<&String> = lines.iter().filter(|l| agent_needs_xing(l)).collect();
+                    let urgent: Vec<&String> = lines.iter().filter(|l| agent_needs_owner(l)).collect();
                     if !urgent.is_empty() {
                         let mut msg = String::from("ATRIUM agent\n");
                         for l in urgent { msg += l; msg.push('\n'); }
@@ -1246,13 +1246,13 @@ mod tests {
     }
 
     #[test]
-    fn only_agent_lines_that_need_xing_ring_the_phone() {
-        assert!(agent_needs_xing("[brain fix] PATCH 123456 ready: task t1\n/approve 123456 to commit it locally"));
-        assert!(agent_needs_xing(r#"{"text":"PATCH 1 ready\n/approve 000001"}"#));
-        assert!(agent_needs_xing("[ops] emergency: chain alarm on the mini"));
-        assert!(!agent_needs_xing("[brain fix] all tests pass at HEAD, no open tasks"));
-        assert!(!agent_needs_xing("[ops-1794292208]  Hourly Goal Sweep Report:  Alarms: - laptop: node-watchdog DOWN"));
-        assert!(!agent_needs_xing("[ductei fix] no fix this run: tests did not pass"));
+    fn only_agent_lines_that_need_owner_ring_the_phone() {
+        assert!(agent_needs_owner("[brain fix] PATCH 123456 ready: task t1\n/approve 123456 to commit it locally"));
+        assert!(agent_needs_owner(r#"{"text":"PATCH 1 ready\n/approve 000001"}"#));
+        assert!(agent_needs_owner("[ops] emergency: chain alarm on the mini"));
+        assert!(!agent_needs_owner("[brain fix] all tests pass at HEAD, no open tasks"));
+        assert!(!agent_needs_owner("[ops-1794292208]  Hourly Goal Sweep Report:  Alarms: - laptop: node-watchdog DOWN"));
+        assert!(!agent_needs_owner("[ductei fix] no fix this run: tests did not pass"));
     }
 
     #[test]

@@ -11,7 +11,7 @@
 //! Each preset call is capped (env ATRIUM_AGENT_PRESET_TIMEOUT_S, default 120 s); a hung call
 //! is killed, recorded as "<preset>: timed out after Ns", and the sweep goes on.
 //!
-//! Phone output (Xing, Nov 4 2026): ONE message per run. No task echo; it holds the AUTO
+//! Phone output (the owner, Nov 4 2026): ONE message per run. No task echo; it holds the AUTO
 //! actions, the model's summary, and the full per-preset log of what matters. The task text
 //! and step trace stay in sweep.log only.
 use ductei_agent::{ollama, preset, run_slice, sweep, Body, Dispatcher, Entry, Message, SliceOutcome, Store};
@@ -137,7 +137,7 @@ fn run() -> Result<(), String> {
     let mut brain = ollama::build_chain(&specs, &charter, &allow, 300);
     let mut d = ollama::GpuHandoff {
         inner: preset::PresetDispatcher {
-            exe: r"D:\ATRIUM\atrium-mcp\target\release\atrium-mcp.exe".into(),
+            exe: std::env::var_os("ATRIUM_MCP_EXE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"D:\ATRIUM\atrium-mcp\target\release\atrium-mcp.exe")),
             inbox: inbox.clone(),
             allow,
         },
@@ -150,7 +150,7 @@ fn run() -> Result<(), String> {
     eprintln!("[{thread}] task: {task}");
     eprintln!("[{thread}] brains: {} (preset cap {}s)", brain.names.join(" > "), cap.as_secs());
 
-    // The one auto-action (Xing, Nov 3 2026): bring atrium back if it is down, else restart a
+    // The one auto-action (the owner, Nov 3 2026): bring atrium back if it is down, else restart a
     // down room. Only through the signed fleet verbs, never a shell; folded into the one report.
     let auto = auto_heal();
     for line in &auto {

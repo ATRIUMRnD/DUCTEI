@@ -241,7 +241,7 @@ fn propose(repo: &Repo, wt: &str) -> Result<String, String> {
     let charter = "You are the ATRIUM fix agent. You propose one small, correct Rust fix. A strict verifier rejects \
                    anything that fails cargo check, clippy -D warnings or cargo test.";
     let mut chain = build_chain(&specs, charter, &[], 900);
-    let ask = prompt(&test, &failure, &rel, &old).replace("Xing's brain repo", &format!("Xing's {} repo", repo.name));
+    let ask = prompt(&test, &failure, &rel, &old).replace("the owner's brain repo", &format!("the owner's {} repo", repo.name));
     let reply = match chain.complete(&[Entry::User { text: ask }])? {
         ModelOut::Text(t) => t,
         ModelOut::ToolCall { tool, .. } => return Err(format!("{test}: model asked for tool {tool} instead of a fix")),
@@ -261,7 +261,7 @@ fn propose(repo: &Repo, wt: &str) -> Result<String, String> {
         return Err(format!("{test}: verifier rejected the fix: {why}"));
     }
 
-    // 5. patch for Xing
+    // 5. patch for the owner
     let msg = format!("Fix failing test {}", test_fn(&test));
     write_patch(repo, wt, &stem(&test), "-", &msg, &format!("failing test {test}"))
 }
