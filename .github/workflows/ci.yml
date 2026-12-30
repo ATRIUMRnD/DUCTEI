@@ -36,7 +36,7 @@ jobs:
     env:
       # Rev-pin discipline (ATRIUM AGENTS.md): bumping this pin is a
       # deliberate, auditable commit, never an implicit float to main.
-      LIMEN_REV: 7522a16d5f3b9ff96284c17008a612072d24a264
+      LIMEN_REV: 7e6b381c832a2077a10fc341151b0d687192b461
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -67,8 +67,8 @@ jobs:
       # ductei_qallow::persist supplies. An older pin would pass for the
       # wrong reason (no gate); a newer relay against an older Qallow is
       # also fine (the v2 header is just data to a pre-Task-4 store).
-      LIMEN_REV: 7522a16d5f3b9ff96284c17008a612072d24a264
-      QALLOW_REV: e69ebd0acaa005916e9207537b34aabe8ce25a01
+      LIMEN_REV: 7e6b381c832a2077a10fc341151b0d687192b461
+      QALLOW_REV: 957ff0664b8fd779446efdd94a04efe406b8f1fc
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -102,7 +102,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       VEYN_REV: 06cb9eaa4b1f970ac20c596d4da0c4e19c2a3ede
-      QALLOW_REV: e69ebd0acaa005916e9207537b34aabe8ce25a01
+      QALLOW_REV: 957ff0664b8fd779446efdd94a04efe406b8f1fc
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -145,13 +145,13 @@ jobs:
   e2e-smoke-loop:
     runs-on: ubuntu-latest
     env:
-      LIMEN_REV: 7522a16d5f3b9ff96284c17008a612072d24a264
+      LIMEN_REV: 7e6b381c832a2077a10fc341151b0d687192b461
       VEYN_REV: 06cb9eaa4b1f970ac20c596d4da0c4e19c2a3ede
       # Must point at a Qallow rev that carries `qallow propose`
       # (qallow_cli/src/propose.rs). Bump in a separate, auditable
       # commit once that lands on Qallow main; until then this job is
       # expected red and must not be a required check.
-      QALLOW_REV: e69ebd0acaa005916e9207537b34aabe8ce25a01
+      QALLOW_REV: 957ff0664b8fd779446efdd94a04efe406b8f1fc
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
