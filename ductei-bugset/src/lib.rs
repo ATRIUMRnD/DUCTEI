@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Hash of tasks.toml plus every break patch. Results are only comparable when it matches.
-pub const SET_SHA256: &str = "cc064ecc7bc9763433038cf200357ea5aa65bf8ca2efc3fd41a3f2db7e7cb8b9";
+pub const SET_SHA256: &str = "561e44df5d946c29f55a6d941ed23d300a7038d51cefb0f6690647f83f6d54d1";
 
 const TASKS: &str = include_str!("../tasks.toml");
 
@@ -447,7 +447,7 @@ mod tests {
     #[test]
     fn the_set_is_well_formed() {
         let s = load().unwrap();
-        assert_eq!((s.version, s.tasks.len(), BREAKS.len()), (1, 20, 20));
+        assert_eq!((s.version, s.tasks.len(), BREAKS.len()), (2, 20, 20));
         assert_eq!(
             s.tasks.iter().filter(|t| t.split == Split::Heldout).count(),
             5

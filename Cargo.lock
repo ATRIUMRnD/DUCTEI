@@ -1503,7 +1503,7 @@ dependencies = [
 [[package]]
 name = "qfltl-crypto"
 version = "0.2.0"
-source = "git+https://github.com/xingxerx/qfltl-crypto?rev=22da08a87a1a3728533b16956aa9cf175c818cd3#22da08a87a1a3728533b16956aa9cf175c818cd3"
+source = "git+https://github.com/xingxerx/qfltl-crypto?rev=5e8b181a47afb4a6205598ad4aefe3f8cdf81071#5e8b181a47afb4a6205598ad4aefe3f8cdf81071"
 dependencies = [
  "aes-gcm",
  "hkdf",
@@ -1519,7 +1519,7 @@ dependencies = [
 [[package]]
 name = "qfltl-it"
 version = "0.2.0"
-source = "git+https://github.com/xingxerx/qfltl-crypto?rev=22da08a87a1a3728533b16956aa9cf175c818cd3#22da08a87a1a3728533b16956aa9cf175c818cd3"
+source = "git+https://github.com/xingxerx/qfltl-crypto?rev=5e8b181a47afb4a6205598ad4aefe3f8cdf81071#5e8b181a47afb4a6205598ad4aefe3f8cdf81071"
 dependencies = [
  "rand 0.8.8",
  "sha2",

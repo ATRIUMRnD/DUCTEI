@@ -27,7 +27,7 @@ run and check execute old code on this machine, and run executes what the model 
 const HOST: &str = "https://github.com/xingxerx";
 /// Old DUCTEI commits name a private repo for an optional dependency these tests never build.
 const PRIVATE_DEP: &str = "https://github.com/xingxerx/QFLTL\"";
-const PUBLIC_DEP: &str = "https://github.com/xingxerx/qfltl-crypto\", rev = \"22da08a87a1a3728533b16956aa9cf175c818cd3\"";
+const PUBLIC_DEP: &str = "https://github.com/xingxerx/qfltl-crypto\", rev = \"5e8b181a47afb4a6205598ad4aefe3f8cdf81071\"";
 
 enum Model {
     FakeFix,
@@ -636,7 +636,7 @@ mod tests {
     #[test]
     fn the_private_dependency_line_becomes_public() {
         let l = r#"qfltl-crypto = { git = "https://github.com/xingxerx/QFLTL", rev = "81bcd1d", optional = true }"#;
-        let want = r#"qfltl-crypto = { git = "https://github.com/xingxerx/qfltl-crypto", rev = "22da08a87a1a3728533b16956aa9cf175c818cd3", optional = true }"#;
+        let want = r#"qfltl-crypto = { git = "https://github.com/xingxerx/qfltl-crypto", rev = "5e8b181a47afb4a6205598ad4aefe3f8cdf81071", optional = true }"#;
         assert_eq!(public_dep(l), want);
         assert_eq!(public_dep("# QFLTL transport"), "# QFLTL transport");
     }
