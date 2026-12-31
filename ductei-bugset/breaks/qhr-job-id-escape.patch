@@ -1,0 +1,32 @@
+diff --git a/ductei-qhr/src/qpu.rs b/ductei-qhr/src/qpu.rs
+index 64e96bfec11dabb29ba52ee6a8e32329e6c55c9c..8deea5ae13e420e4780d09439609305d63cc8b0a 100644
+--- a/ductei-qhr/src/qpu.rs
++++ b/ductei-qhr/src/qpu.rs
+@@ -97,19 +97,6 @@ pub fn shots_to_optimum(p: f64, conf: f64) -> Option<u64> {
+     Some(((1.0 - conf).ln() / (1.0 - p).ln()).ceil().max(1.0) as u64)
+ }
+ 
+-/// A job id names files in the spool (`pending/{id}.json`, `certs/{id}.json`),
+-/// so it must be a plain file stem. Without this check an id such as
+-/// `..\..\x` would be joined onto the spool path and written outside it.
+-pub fn safe_job_id(id: &str) -> Result<(), String> {
+-    const RESERVED: [&str; 22] = ["CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+-                                  "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"];
+-    let stem = id.split('.').next().unwrap_or("").to_ascii_uppercase();
+-    let ok = !id.is_empty() && id.len() <= 96 && !id.starts_with('.')
+-        && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+-        && !RESERVED.contains(&stem.as_str());
+-    if ok { Ok(()) } else { Err(format!("job id {id:?} is not a safe file name: use 1 to 96 of A-Z a-z 0-9 . _ - with no leading dot")) }
+-}
+-
+ /// Mirror of what limend's `_request_from_json` reads. Unknown keys are
+ /// rejected here so a typo cannot silently drop a constraint.
+ #[derive(Deserialize)]
+@@ -139,7 +126,6 @@ impl QpuLane {
+ 
+     /// Returns the variable count after validating the request.
+     fn validate(&self, job: &Job) -> Result<usize, String> {
+-        safe_job_id(&job.task.id)?;
+         let r: Request = serde_json::from_str(&job.payload).map_err(|e| format!("qpu.run payload is not a limend request: {e}"))?;
+         if r.qubo.is_empty() { return Err("qubo is empty".into()); }
+         let mut vars = std::collections::BTreeSet::new();

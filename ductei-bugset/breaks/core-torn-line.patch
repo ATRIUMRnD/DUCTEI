@@ -1,0 +1,24 @@
+diff --git a/ductei-core/src/lib.rs b/ductei-core/src/lib.rs
+index 9b0ebd78951d8aec31d547bdbf43ec546ad64dca..9a194aa9a073158afff8d49bddd47059d608850d 100644
+--- a/ductei-core/src/lib.rs
++++ b/ductei-core/src/lib.rs
+@@ -143,10 +143,6 @@ impl LogStore {
+     /// (see `marks`), so a poller calling `replay(cursor)` once a second on a
+     /// log of any size reads only the new lines. A cursor below the remembered
+     /// point (`replay(0)`) still scans from the start.
+-    ///
+-    /// Only whole lines count. A last line with no newline is one the writer
+-    /// has not finished (or a crash tore); it is left for the next replay
+-    /// instead of being counted and skipped for good.
+     pub fn replay(&self, cursor: usize) -> std::io::Result<(Vec<Envelope>, usize)> {
+         let mut f = File::open(&self.path)?;
+         let len = f.metadata()?.len();
+@@ -159,7 +155,7 @@ impl LogStore {
+         loop {
+             buf.clear();
+             let got = r.read_until(b'\n', &mut buf)?;
+-            if got == 0 || buf.last() != Some(&b'\n') { break; }
++            if got == 0 { break; }
+             off += got as u64;
+             n += 1;
+             if n > cursor {

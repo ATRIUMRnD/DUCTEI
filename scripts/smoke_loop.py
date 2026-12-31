@@ -21,7 +21,7 @@ The two relay hops share ONE `--store-dir`, so the sensor cue and the
 certificate it caused live in the same durable state -- that is what
 "one app" means at the persistence layer.
 
-Scenarios (the standard four, over the full loop):
+Scenarios (the standard four, over the full loop, then the job door):
   1. good cue            REM cue -> LMDB -> proposal -> limend cert ->
                           LMDB; both records readable via `qallow get`
   2. restart replicability every process is fresh per step; a second
@@ -31,16 +31,25 @@ Scenarios (the standard four, over the full loop):
                           key never proposes (exit 1, nothing written);
                           a malformed spool request is witnessed in
                           failed/ and never reaches the store
-  4. invariants           I1 credential sentinel absent from every log,
+  4. job door             two REM cues from ONE device go through
+                          `qallow propose --job-out --lamport` and
+                          `atrium-os submit`: two distinct job ids, two
+                          receipts that `atrium-os receipt` accepts, both
+                          read back from Qallow (persist_state 2); the
+                          second is a cache hit labelled with its own job
+  5. invariants           I1 credential sentinel absent from every log,
                           frame, spool file and LMDB value; I2 scopes
                           exact per hop; I4 sent/ implies gettable;
                           I5 exactly one accepted line per hop per cue
+
+The door's own CANON gate only accepts state under D:\\ATRIUM, D:\\dev, E:\\ATRIUM
+or E:\\dev, so on Windows pass a --workdir there (the default temp dir is refused).
 
 Usage:
   python scripts/smoke_loop.py --limen <LIMEN checkout> --veyn <VEYN checkout> \
       --qallow-cli <built qallow binary> \
       [--relay <ductei-limen-relay>] [--qallow-relay <ductei-qallow-relay>] \
-      [--workdir DIR]
+      [--atrium-os <atrium-os>] [--workdir DIR]
 """
 
 from __future__ import annotations
@@ -52,6 +61,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 PASS = "PASS"
@@ -60,6 +70,7 @@ TOKEN_SENTINEL = "SMOKE-LOOP-SECRET-TOKEN-do-not-leak"
 CERT_SCOPE = "qallow.semantic.cert"
 REM_SCOPE = "veyn.rem_event"
 FORWARD_SCOPE = "qallow.ingest.forwarded"
+OS_RECEIPT_SCOPE = "atrium.os.receipt"
 _failures: list[str] = []
 
 
@@ -83,6 +94,16 @@ def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     return subprocess.run([str(c) for c in cmd], capture_output=True, text=True, **kw)
 
 
+def receipt_output(rc: dict) -> dict:
+    """The lane's output inside a done receipt (status_json is {"status": "done", "detail": "<json>"})."""
+    try:
+        st = json.loads(rc.get("status_json") or "{}")
+        out = json.loads(st["detail"]) if st.get("status") == "done" else {}
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return {}
+    return out if isinstance(out, dict) else {}
+
+
 class Loop:
     """All the binaries and directories of one loop instance."""
 
@@ -91,6 +112,7 @@ class Loop:
         self.qallow = args.qallow_cli
         self.relay = args.relay
         self.qrelay = args.qallow_relay
+        self.atrium_os = args.atrium_os
         self.smoke_bin = smoke_bin
         self.veyn = root / "veyn"            # VEYN's own DUCTEI channel log
         self.veyn_out = root / "veyn-out"    # VEYN-hop relay state
@@ -98,6 +120,7 @@ class Loop:
         self.limen_ductei = root / "ductei"  # ductei-limen-relay state (sibling of spool)
         self.limen_out = root / "limen-out"  # LIMEN-hop relay state
         self.store = root / "store"          # THE shared LMDB store
+        self.door = root / "door"            # atrium-os config, state, job files and receipts
         for d in ("pending", "done", "certs", "failed"):
             (self.spool / d).mkdir(parents=True, exist_ok=True)
         self.veyn.mkdir(parents=True, exist_ok=True)
@@ -135,12 +158,59 @@ class Loop:
     def propose(self, key: str) -> subprocess.CompletedProcess:
         return run([self.qallow, "propose", self.store, key, self.spool])
 
+    def propose_job(self, key: str, job: Path, lamport: int) -> subprocess.CompletedProcess:
+        return run([self.qallow, "propose", self.store, key, self.spool, f"--job-out={job}", f"--lamport={lamport}"])
+
     # --- hands: LIMEN ----------------------------------------------------
     def think(self) -> None:
         env = dict(os.environ)
         env["LIMEN_QPU_TOKEN"] = TOKEN_SENTINEL  # I1: must never leave limend's env
         r = run([sys.executable, "-m", "limen.limend", self.spool, "--once"], cwd=self.limen_dir, env=env)
         r.check_returncode()
+
+    # --- the job door: atrium-os -----------------------------------------
+    def door_config(self) -> Path:
+        """An [os] table for this loop only: its own QHR state, the loop's spool and store."""
+        (self.door / "state").mkdir(parents=True, exist_ok=True)
+        cfg = self.door / "os.toml"
+        q = lambda p: f"'{Path(p).as_posix()}'"  # TOML literal strings: no escapes in Windows paths
+        cfg.write_text(f"""[os]
+state = {q(self.door / 'state')}
+spool = {q(self.spool)}
+
+[os.persist]
+channel = {q(self.door / 'channel')}
+qallow_relay = {q(self.qrelay)}
+qallow_cli = {q(self.qallow)}
+store = {q(self.store)}
+out = {q(self.door / 'qallow-out')}
+""")
+        return cfg
+
+    def submit(self, cfg: Path, job: Path, receipt: Path) -> subprocess.CompletedProcess:
+        """`atrium-os submit`, with one limend pass once the request is spooled.
+
+        The door waits on limend, and `limend --once` exits on an empty spool, so
+        limend only runs after the request lands (a cache hit needs no limend).
+        """
+        job_id = json.loads(job.read_text())["id"]
+        p = subprocess.Popen([str(self.atrium_os), "submit", str(cfg), str(job), "--out", str(receipt)],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        pending = self.spool / "pending" / f"{job_id}.json"
+        t = time.monotonic()
+        while p.poll() is None and not pending.exists() and time.monotonic() - t < 15:
+            time.sleep(0.05)
+        if p.poll() is None:
+            self.think()
+        try:
+            out, err = p.communicate(timeout=150)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            out, err = p.communicate()
+        return subprocess.CompletedProcess(p.args, p.returncode, out, err)
+
+    def verify(self, cfg: Path, receipt: Path, job: Path) -> subprocess.CompletedProcess:
+        return run([self.atrium_os, "receipt", cfg, receipt, "--job", job, "--allow-unpinned"])
 
     # --- helpers ---------------------------------------------------------
     def rem_keys(self) -> list[str]:
@@ -247,11 +317,84 @@ def scenario_malformed(loop: Loop) -> None:
     check(r.returncode != 0, "VEYN bridge aborts on a malformed event spec", "nonzero exit")
 
 
+def scenario_door(loop: Loop) -> None:
+    print("scenario 4: two REM cues from one device through the atrium-os job door")
+    cfg = loop.door_config()
+    device = "oneiro-watch-door"
+    cues: list[dict] = []
+    for n in (1, 2):
+        # An explicit ts per cue, as the real daemon stamps one per event. Without it the bridge
+        # smoke restarts its synthetic clock in every process, so cue 2 would carry cue 1's
+        # lamport and the channel would reject it as a replay.
+        ts = 1_700_000_100_000 + n
+        r = loop.sense([{"device_id": device, "source": "watch", "metric": "rem_detected", "value": 1.0,
+                         "unit": "bool", "ts": ts}])
+        check(r.returncode == 0, f"VEYN bridge accepted REM cue {n} from {device}", r.stderr)
+        loop.relay_veyn_hop()
+        fresh = [e for e in read_jsonl(loop.veyn / "accepted.jsonl")
+                 if e["scopes"] == [REM_SCOPE] and int(e["lamport"]) == ts]
+        check(len(fresh) == 1, f"REM cue {n} is a new channel entry (lamport {ts}), not a replay",
+              f"{len(fresh)} entries with lamport {ts}")
+        if not fresh:
+            return
+        entry = fresh[0]
+        store_key = f"{REM_SCOPE}|{entry['key']}"
+        check(loop.get(store_key) is not None, f"REM cue {n} persisted in the shared LMDB store", "FOUND")
+
+        job = loop.door / f"cue-{n}.job.json"
+        p = loop.propose_job(store_key, job, int(entry["lamport"]))
+        check(p.returncode == 0 and p.stdout.startswith("job:") and job.exists(),
+              f"`qallow propose --job-out` wrote a door job for cue {n}", p.stdout + p.stderr)
+        if not job.exists():
+            return
+        text = job.read_text()
+        spec = json.loads(text)
+        check("origin" not in spec.get("payload", {}) and "token" not in text.lower(),
+              f"job {n} has no origin field and no credential-shaped field (I1)", "no origin, no token")
+
+        receipt = loop.door / f"cue-{n}.receipt.json"
+        s = loop.submit(cfg, job, receipt)
+        detail = s.stderr.strip() or s.stdout[-400:]
+        if "outside allowed roots" in detail:
+            detail += " (the door's CANON gate: pass --workdir under D:\\ATRIUM, D:\\dev, E:\\ATRIUM or E:\\dev)"
+        check(s.returncode == 0 and receipt.exists(), f"`atrium-os submit` returned done for cue {n}", detail)
+        if not receipt.exists():
+            return
+        cues.append({"key": store_key, "lamport": int(entry["lamport"]), "id": spec["id"], "job": job,
+                     "receipt": receipt, "rc": json.loads(receipt.read_text())})
+
+    a, b = cues
+    if a["key"] == b["key"]:
+        print(f"  note  VEYN gave both cues one key ({a['key']}); only the lamport tells them apart "
+              f"({a['lamport']} vs {b['lamport']})")
+    check(a["id"] != b["id"], "two cues from one device are two jobs with distinct ids", f"{a['id']} != {b['id']}")
+    for n, c in enumerate(cues, 1):
+        check(c["rc"].get("job_id") == c["id"], f"receipt {n} names its own job", c["id"])
+        check(c["rc"].get("persist_state") == 2, f"receipt {n} was read back from Qallow (persist_state 2)",
+              f"2, got {c['rc'].get('persist_state')}: {c['rc'].get('persist_reason')}")
+        v = loop.verify(cfg, c["receipt"], c["job"])
+        check(v.returncode == 0 and v.stdout.startswith("VALID"), f"`atrium-os receipt` accepts receipt {n}",
+              v.stdout.strip() + v.stderr.strip())
+        check(loop.get(f"{OS_RECEIPT_SCOPE}|{OS_RECEIPT_SCOPE}.{c['id']}") is not None,
+              f"receipt {n} is gettable from the shared store", "FOUND")
+
+    first, second = receipt_output(a["rc"]), receipt_output(b["rc"])
+    check(first.get("job_id") == a["id"] and not first.get("cached"), "the first cue ran on limend", a["id"])
+    check(second.get("cached") is True and second.get("job_id") == b["id"] and second.get("cached_from") == a["id"],
+          "the second cue is a cache hit labelled with its own job that names the producer",
+          f"job_id {b['id']}, cached_from {a['id']}; got {second}")
+
+    loop.relay_limen_hop()
+    check(loop.get(f"{CERT_SCOPE}|limen.cert.{a['id']}") is not None,
+          "the door job's limend certificate reached the same store", "FOUND")
+
+
 def scenario_invariants(loop: Loop, jobs: list[str]) -> None:
-    print("scenario 4: invariants across the whole loop")
+    print("scenario 5: invariants across the whole loop")
     artifacts = list(loop.veyn.glob("*.jsonl")) + list((loop.veyn_out / "ductei").glob("*.jsonl")) \
         + list(loop.limen_ductei.glob("*.jsonl")) + list((loop.limen_out / "ductei").glob("*.jsonl")) \
-        + list(loop.spool.rglob("*.json")) + list(loop.veyn_out.rglob("*.qsw")) + list(loop.limen_out.rglob("*.qsw"))
+        + list(loop.spool.rglob("*.json")) + list(loop.veyn_out.rglob("*.qsw")) + list(loop.limen_out.rglob("*.qsw")) \
+        + list(loop.door.rglob("*.json")) + list(loop.door.rglob("*.jsonl"))
     leaked = [a for a in artifacts if TOKEN_SENTINEL.encode() in a.read_bytes()]
     check(not leaked, "credential sentinel absent from every log, spool file and frame (I1)", str(leaked))
     for job in jobs:
@@ -266,6 +409,8 @@ def scenario_invariants(loop: Loop, jobs: list[str]) -> None:
         check(scopes == {(FORWARD_SCOPE,)}, f"{hop.name} relay log carries exactly [{FORWARD_SCOPE}] (I2)", str(scopes))
     limen_scopes = {tuple(e["scopes"]) for e in read_jsonl(loop.limen_ductei / "accepted.jsonl")}
     check(limen_scopes == {(CERT_SCOPE,)}, f"LIMEN channel carries exactly [{CERT_SCOPE}] (I2)", str(limen_scopes))
+    door_scopes = {tuple(e["scopes"]) for e in read_jsonl(loop.door / "channel" / "accepted.jsonl")}
+    check(door_scopes == {(OS_RECEIPT_SCOPE,)}, f"door channel carries exactly [{OS_RECEIPT_SCOPE}] (I2)", str(door_scopes))
 
     for hop in (loop.veyn_out, loop.limen_out):
         sent_count = len(list((hop / "sent").glob("*.qsw")))
@@ -275,12 +420,13 @@ def scenario_invariants(loop: Loop, jobs: list[str]) -> None:
               f"{hop.name}: every accepted line has a sent/ frame and vice versa (I4/I5)", "equal counts")
 
 
-def build_relays(ductei_root: Path) -> tuple[Path, Path]:
-    subprocess.run(["cargo", "build", "-p", "ductei-limen", "-p", "ductei-qallow"],
+def build_relays(ductei_root: Path) -> tuple[Path, Path, Path]:
+    subprocess.run(["cargo", "build", "-p", "ductei-limen", "-p", "ductei-qallow", "-p", "atrium-os"],
                    check=True, cwd=ductei_root, capture_output=True, text=True)
     exe = ".exe" if os.name == "nt" else ""
     return (ductei_root / "target" / "debug" / f"ductei-limen-relay{exe}",
-            ductei_root / "target" / "debug" / f"ductei-qallow-relay{exe}")
+            ductei_root / "target" / "debug" / f"ductei-qallow-relay{exe}",
+            ductei_root / "target" / "debug" / f"atrium-os{exe}")
 
 
 def build_bridge_smoke(veyn: Path) -> Path:
@@ -301,14 +447,16 @@ def main() -> int:
     parser.add_argument("--qallow-cli", type=Path, required=True)
     parser.add_argument("--relay", type=Path, default=None)
     parser.add_argument("--qallow-relay", type=Path, default=None)
+    parser.add_argument("--atrium-os", type=Path, default=None)
     parser.add_argument("--workdir", type=Path, default=None)
     args = parser.parse_args()
 
     ductei_root = Path(__file__).resolve().parent.parent
-    if args.relay is None or args.qallow_relay is None:
-        r, q = build_relays(ductei_root)
+    if args.relay is None or args.qallow_relay is None or args.atrium_os is None:
+        r, q, o = build_relays(ductei_root)
         args.relay = args.relay or r
         args.qallow_relay = args.qallow_relay or q
+        args.atrium_os = args.atrium_os or o
     if not args.qallow_cli.exists():
         print(f"qallow_cli binary not found: {args.qallow_cli}")
         return 2
@@ -326,6 +474,7 @@ def main() -> int:
     first = scenario_good(loop)
     scenario_restart(loop, first)
     scenario_malformed(loop)
+    scenario_door(loop)
     jobs = [p.stem for p in (loop.spool / "certs" / "sent").glob("*.json")]
     scenario_invariants(loop, jobs)
 
@@ -335,7 +484,7 @@ def main() -> int:
         for f in _failures:
             print(f"  - {f}")
         return 1
-    print("smoke-loop: all four scenarios passed, the loop closed, invariants held")
+    print("smoke-loop: all five scenarios passed, the loop closed through the door, invariants held")
     return 0
 
 

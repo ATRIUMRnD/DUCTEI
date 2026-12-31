@@ -1,0 +1,19 @@
+diff --git a/ductei-mcp/src/lib.rs b/ductei-mcp/src/lib.rs
+index d51c35a5f131f12fda62269d6768072b01c2e088..dbb2f400a67e81725f26d65d6ea7c948cdbf4e2c 100644
+--- a/ductei-mcp/src/lib.rs
++++ b/ductei-mcp/src/lib.rs
+@@ -767,12 +767,8 @@ pub fn verify_chain(dir: &Path, trust: &VerifyTrust, mut check: impl FnMut(&Rece
+                 }
+                 _ => rep.errors.push(format!("seq {s}: signed with {} but no matching public key / sig", r.scheme)),
+             }
+-        } else {
+-            if !r.body.kid.is_empty() { rep.errors.push(format!("seq {s}: unsigned receipt carries kid")); }
+-            let pinned = trust.fingerprint.is_some() || (trust.pubkey.is_some() && !trust.allow_unpinned);
+-            if pinned && !trust.unsigned_through.is_some_and(|t| s <= t) {
+-                rep.errors.push(format!("seq {s}: unsigned receipt under a pinned key"));
+-            }
++        } else if !r.body.kid.is_empty() {
++            rep.errors.push(format!("seq {s}: unsigned receipt carries kid"));
+         }
+         check(&r, &mut rep);
+         expect_seq = s + 1;

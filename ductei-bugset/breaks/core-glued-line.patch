@@ -1,0 +1,38 @@
+diff --git a/ductei-core/src/lib.rs b/ductei-core/src/lib.rs
+index 9b0ebd78951d8aec31d547bdbf43ec546ad64dca..50db313d2df48fc5c53bc3d42989641eeb71ca09 100644
+--- a/ductei-core/src/lib.rs
++++ b/ductei-core/src/lib.rs
+@@ -121,21 +121,6 @@ impl LogStore {
+         write_line(&mut self.file, &line)?;
+         self.file.sync_data()
+     }
+-    /// Writer-side repair, for the process that owns this log. If a crash left
+-    /// a half-written last line, end it with a newline so the next append
+-    /// starts a fresh line instead of being glued onto the fragment (which
+-    /// would lose both). Returns true if a repair was made.
+-    pub fn seal_torn_tail(&mut self) -> std::io::Result<bool> {
+-        let mut f = File::open(&self.path)?;
+-        if f.metadata()?.len() == 0 { return Ok(false); }
+-        f.seek(SeekFrom::End(-1))?;
+-        let mut last = [0u8; 1];
+-        f.read_exact(&mut last)?;
+-        if last[0] == b'\n' { return Ok(false); }
+-        self.file.write_all(b"\n")?;
+-        self.file.sync_data()?;
+-        Ok(true)
+-    }
+     /// Replay from a line cursor. Returns (envelopes, next_cursor).
+     ///
+     /// Cost is the data appended since the last replay of this log in this
+@@ -260,10 +245,7 @@ pub struct Channel {
+ }
+ impl Channel {
+     pub fn open(policy: ScopePolicy, log_path: impl AsRef<Path>, reject_log_path: impl AsRef<Path>) -> std::io::Result<Self> {
+-        let mut log = LogStore::open(&log_path)?;
+-        if log.seal_torn_tail()? {
+-            eprintln!("ductei: {} ended in a half-written line (crash mid-append); sealed it so new entries start clean", log_path.as_ref().display());
+-        }
++        let log = LogStore::open(&log_path)?;
+         // Rebuild gate state from the accepted log so restarts stay consistent.
+         let mut gate = gate::CausalGate::new();
+         let (past, _) = log.replay(0)?;

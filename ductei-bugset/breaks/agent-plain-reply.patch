@@ -1,0 +1,74 @@
+diff --git a/ductei-agent/src/ollama.rs b/ductei-agent/src/ollama.rs
+index eabf159645e6795780105ae5a1813f66dd5ebcef..23aac74fcd72839e9e00fafce5c76091254f06b2 100644
+--- a/ductei-agent/src/ollama.rs
++++ b/ductei-agent/src/ollama.rs
+@@ -22,10 +22,6 @@
+ //! whose runner crashed, or whose server did not answer gets one more try after a short
+ //! pause before the Chain moves on. LM Studio reloads the model on that retry (complete()
+ //! calls lms_ensure_loaded first); Ollama restarts a crashed runner on the next request.
+-//!
+-//! Plain mode (Nov 9 2026): a brain built with no presets has no tools (the fix agent). Its
+-//! system prompt does not mention run_preset or JSON, and its reply is returned whole as text
+-//! (never cut to RAW_REPLY_CHARS, never read as a tool call), so a full replacement file survives.
+ 
+ use crate::{Entry, Model, ModelOut};
+ use serde_json::{json, Value};
+@@ -71,14 +67,6 @@ fn tail(s: &str, n: usize) -> String {
+ }
+ 
+ pub fn system_prompt(charter: &str, presets: &[String]) -> String {
+-    // No presets = no tools (plain mode). Describing run_preset and a JSON reply here made the
+-    // model ask for a tool or wrap its answer instead of returning the file it was asked for.
+-    if presets.is_empty() {
+-        return format!(
+-            "{charter}\n\nYou have no tools here. Answer the request directly in plain text, in exactly the format it \
+-             asks for (no JSON wrapper). Keep reasoning brief."
+-        );
+-    }
+     format!(
+         "{}\n\nYou act only through one tool: run_preset with args {{\"name\": <preset>, \"cwd\": <folder>}}. \
+          cwd must be D:\\ATRIUM or a folder inside it (fleet presets: D:\\ATRIUM; cargo presets: D:\\ATRIUM\\DUCTEI). \
+@@ -169,10 +157,8 @@ fn read_ollama_as(v: &Value, plain: bool) -> Result<Reply, String> {
+     if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
+         return Err(format!("ollama: {e}"));
+     }
+-    if !plain {
+-        if let Some(tc) = first_tool_call(&v["message"]["tool_calls"]) {
+-            return Ok(Reply::Out(tc));
+-        }
++    if let Some(tc) = first_tool_call(&v["message"]["tool_calls"]) {
++        return Ok(Reply::Out(tc));
+     }
+     let (inline, content) = split_think(v["message"]["content"].as_str().unwrap_or(""));
+     if content.is_empty() {
+@@ -183,7 +169,7 @@ fn read_ollama_as(v: &Value, plain: bool) -> Result<Reply, String> {
+             prompt_tokens: v["prompt_eval_count"].as_u64().unwrap_or(0),
+         });
+     }
+-    Ok(Reply::Out(if plain { ModelOut::Text(content) } else { parse_reply(&content) }))
++    Ok(Reply::Out(parse_reply(&content)))
+ }
+ 
+ /// OpenAI-compatible reply, agent mode (JSON say/tool).
+@@ -203,10 +189,8 @@ fn read_openai_as(v: &Value, plain: bool) -> Result<Reply, String> {
+         return Err("openai-compat reply has no choices".into());
+     }
+     let msg = &c["message"];
+-    if !plain {
+-        if let Some(tc) = first_tool_call(&msg["tool_calls"]) {
+-            return Ok(Reply::Out(tc));
+-        }
++    if let Some(tc) = first_tool_call(&msg["tool_calls"]) {
++        return Ok(Reply::Out(tc));
+     }
+     let (inline, content) = split_think(msg["content"].as_str().unwrap_or(""));
+     if content.is_empty() {
+@@ -218,7 +202,7 @@ fn read_openai_as(v: &Value, plain: bool) -> Result<Reply, String> {
+             prompt_tokens: v["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
+         });
+     }
+-    Ok(Reply::Out(if plain { ModelOut::Text(content) } else { parse_reply(&content) }))
++    Ok(Reply::Out(parse_reply(&content)))
+ }
+ 
+ /// After the retry also came back empty: always an error. Reasoning is never the answer;

@@ -32,8 +32,27 @@ pub fn generate_self_signed(subject_alt_name: &str) -> Result<SelfSigned, Channe
     })
 }
 
+/// QUIC handshakes offer the hybrid post-quantum key exchange
+/// (X25519MLKEM768) first. The ring provider has no ML-KEM, so it would
+/// fall back to classical X25519 only.
 fn ensure_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+#[cfg(test)]
+mod pq_tests {
+    #[test]
+    fn quic_offers_hybrid_post_quantum_first() {
+        super::ensure_crypto_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("no rustls provider installed");
+        let first = provider.kx_groups.first().expect("provider has no key exchange groups").name();
+        assert_eq!(
+            first,
+            rustls::NamedGroup::X25519MLKEM768,
+            "QUIC's first key exchange is {first:?}, not the hybrid X25519MLKEM768"
+        );
+    }
 }
 
 fn write_frame_sync(buf: &mut Vec<u8>, env: &Envelope) -> std::io::Result<()> {

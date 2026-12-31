@@ -1,0 +1,15 @@
+diff --git a/ductei-router/src/lib.rs b/ductei-router/src/lib.rs
+index 302bade77c9dcb302b882bbd673e5fdf2253cbea..f0622e9a810b770138c7a5e09ca4964b32a198aa 100644
+--- a/ductei-router/src/lib.rs
++++ b/ductei-router/src/lib.rs
+@@ -74,9 +74,7 @@ fn norm(p: &Path) -> String { p.to_string_lossy().replace('/', "\\").trim_end_ma
+ 
+ impl Canon {
+     fn path_reason(&self, p: &Path) -> Option<String> {
+-        // Split on both separators ourselves: on Linux a Windows path like D:\a\..\b
+-        // is a single component, so Path::components alone never sees the "..".
+-        if p.components().any(|c| matches!(c, Component::ParentDir)) || norm(p).split('\\').any(|c| c == "..") {
++        if p.components().any(|c| matches!(c, Component::ParentDir)) {
+             return Some(format!("path traversal refused: {}", p.display()));
+         }
+         let s = norm(p);

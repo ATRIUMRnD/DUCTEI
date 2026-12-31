@@ -1,0 +1,3 @@
+# Hashed byte for byte: no line-ending conversion.
+tasks.toml -text
+breaks/** -text
